@@ -279,6 +279,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Diário de execução anterior para retomar"
     )
 
+    p_tax_aplicar_provider.add_argument(
+        "--snapshot", type=Path, default=None,
+        help="Snapshot Bling local escolhido explicitamente (permite cache antigo; sem leitura da API)"
+    )
+
     p_tax_rev = tax_sub.add_parser("reverter", help="Desfaz uma aplicação (diário aplicacao-*.json)")
     p_tax_rev.add_argument("aplicacao", type=Path)
     tax_sub.add_parser(
@@ -649,6 +654,7 @@ def main(argv: list[str] | None = None) -> None:
                 provider=args.provider,
                 dry_run=args.dry_run,
                 retomar=args.retomar,
+                snapshot_arquivo=args.snapshot,
             )
             print(f"Diário da aplicação: {destino}")
 

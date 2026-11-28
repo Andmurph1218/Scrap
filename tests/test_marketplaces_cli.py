@@ -153,12 +153,37 @@ def test_tax_aplicar_bling_dry_run_with_plano(monkeypatch, capsys, tmp_path):
     # Mock da TAXONOMIA para apontar para nosso diretório temporário
     monkeypatch.setattr("wago.taxonomia.modelo.TAXONOMIA", tmp_path)
 
+    snapshot = tmp_path / "bling_snapshot.json"
+    snapshot.write_text(json.dumps({"store_id": "bling", "categorias": [], "produtos": []}), encoding="utf-8")
+    monkeypatch.setattr("wago.marketplaces.criar_provider", lambda *_: pytest.fail("dry-run não autentica"))
+
     # Dry-run deve executar sem levantar exceção (mas falha se taxonomia não aprovada)
-    main(["taxonomia", "tax-aplicar", "--provider", "bling", "--dry-run"])
+    main(["taxonomia", "tax-aplicar", "--provider", "bling", "--dry-run", "--snapshot", str(snapshot)])
 
     # O dry-run deve mostrar a simulação
     saida = capsys.readouterr().out
     assert "[DRY-RUN]" in saida
+    assert "Snapshot: 1 requisições API estimadas" in saida
+    assert str(snapshot) in saida
+
+
+def test_dry_run_bling_plano_incompleto_bloqueia_sem_api(monkeypatch, capsys, tmp_path):
+    import json
+
+    from wago.taxonomia.aplicar import ORDEM
+
+    snapshot = tmp_path / "bling_snapshot.json"
+    snapshot.write_text(json.dumps({"store_id": "bling", "produtos": [], "categorias": []}), encoding="utf-8")
+    fases = {fase: [] for fase in ORDEM}
+    fases["mover"] = [{"seq": i, "acao": "mover_produto", "produto": i, "para": [10]} for i in range(1, 52)]
+    planos = tmp_path / "planos"
+    planos.mkdir()
+    (planos / "plano-bling-teste.json").write_text(json.dumps({"fases": fases, "snapshot_antes": str(snapshot)}), encoding="utf-8")
+    monkeypatch.setattr("wago.taxonomia.modelo.TAXONOMIA", tmp_path)
+    monkeypatch.setattr("wago.marketplaces.criar_provider", lambda *_: pytest.fail("dry-run não autentica"))
+    with pytest.raises(SystemExit, match="bloqueada.*51 consultas excepcionais"):
+        main(["taxonomia", "tax-aplicar", "--provider", "bling", "--dry-run"])
+    assert "[DRY-RUN] Simulação" in capsys.readouterr().out
 
 
 def test_tax_aplicar_bling_valida_reparentar(monkeypatch, capsys):

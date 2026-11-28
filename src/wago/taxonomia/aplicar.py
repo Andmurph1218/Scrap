@@ -641,6 +641,7 @@ def tax_aplicar_provider(
     limite_diario: int | None = None,
     tamanho_lote: int = 50,
     pausa_lote: float = 30,
+    snapshot_arquivo: Path | None = None,
 ) -> Path:
     """Aplica o plano mais recente no provider especificado (nuvemshop ou bling).
 
@@ -670,10 +671,30 @@ def tax_aplicar_provider(
     except ValueError as exc:
         raise SystemExit(f"Plano inválido para {provider}: {exc}") from exc
 
+    if provider == "bling":
+        snapshot_arquivo = snapshot_arquivo or plano.get("snapshot_antes")
+    if snapshot_arquivo is not None and provider != "bling":
+        raise ValueError("--snapshot é exclusivo do Bling")
+
     if dry_run:
         log(f"[DRY-RUN] Simulação: {len(acoes)} ação(ões) do plano {planos[-1].name}")
-        for acao in acoes:
+        if provider == "bling":
+            from wago.marketplaces.bling_provider import BlingProvider
+
+            ids = [a["produto"] for a in acoes if a["acao"] in ("mover_produto", "arquivar_produto")]
+            try:
+                snapshot = gerar_snapshot_parcial(BlingProvider(None), ids, snapshot_arquivo=snapshot_arquivo,
+                                                  consultar_ausentes=True, dry_run=True)
+            except ValueError as exc:
+                raise SystemExit(f"Simulação bloqueada antes de qualquer chamada à API: {exc}") from exc
+            log(f"[DRY-RUN] Snapshot: {snapshot['requisicoes_api_estimadas']} requisições API estimadas (1 sonda + {len(snapshot['ausentes_cache'])} GETs excepcionais).")
+            log(f"  Máximo API incluindo retries/401: {snapshot['requisicoes_api_maximas']}. Executadas nesta simulação: 0.")
+            log(f"  Fonte: {snapshot['fonte_snapshot']} · gerado em: {snapshot['snapshot_gerado_em']}")
+            log(f"  {len(snapshot['produtos'])} produto(s) · {len(snapshot['categorias'])} categoria(s). Nenhuma autenticação ou escrita na loja.")
+        for acao in acoes[:10] if provider == "bling" else acoes:
             log(f"  #{acao['seq']} {acao['acao']}")
+        if provider == "bling" and len(acoes) > 10:
+            log(f"  ... mais {len(acoes) - 10} ação(ões), não executadas.")
         return pasta_aplicacoes() / f"dry-run-{planos[-1].name}"
 
     provider_obj = criar_provider(provider)
@@ -694,13 +715,13 @@ def tax_aplicar_provider(
     bling_mapping = {}
     if provider == "bling":
         from wago.config import STATE
-        # Preferir bling_mapping_real.json (IDs reais do Bling), fallback para bling_mapping.json
+        # Priorizar o mapping usado pelo plano; manter IDs legados como fallback.
         mapping_real_path = STATE / "bling_mapping_real.json"
         mapping_path = STATE / "bling_mapping.json"
         if mapping_real_path.exists():
             bling_mapping = json.loads(mapping_real_path.read_text(encoding="utf-8"))
-        elif mapping_path.exists():
-            bling_mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
+        if mapping_path.exists():
+            bling_mapping.update(json.loads(mapping_path.read_text(encoding="utf-8")))
 
     resolver = IDResolver(provider, tax_aprovada, bling_mapping, {})
 
@@ -718,9 +739,9 @@ def tax_aplicar_provider(
                 caminho_snap = TAXONOMIA_SNAPSHOTS / snapshot_snap
                 log(f"Usando snapshot existente: {caminho_snap.name}")
             else:
-                snapshot, caminho_snap = _snapshot_antes(provider_obj, provider, acoes, resolver, log)
+                snapshot, caminho_snap = _snapshot_antes(provider_obj, provider, acoes, resolver, log, snapshot_arquivo=snapshot_arquivo)
         else:
-            snapshot, caminho_snap = _snapshot_antes(provider_obj, provider, acoes, resolver, log)
+            snapshot, caminho_snap = _snapshot_antes(provider_obj, provider, acoes, resolver, log, snapshot_arquivo=snapshot_arquivo)
         log(f"  snapshot: {caminho_snap.name} ({len(snapshot['categorias'])} categorias, {len(snapshot['produtos'])} produtos)")
     except (ErroRateLimit, CanceladoBling) as exc:
         if provider != "bling":
@@ -742,14 +763,16 @@ def tax_aplicar_provider(
         pasta_aplicacoes() / f"aplicacao-{provider}-{datetime.now().strftime('%Y%m%dT%H%M%S%f')}.json",
         {"tipo": "aplicacao", "provider": provider, "iniciada_em": datetime.now().isoformat(timespec="seconds"),
          "plano": planos[-1].name, "snapshot_antes": caminho_snap.name, "status": "em_andamento",
-         "total_acoes": len(acoes_do_plano), "retomada_de": retomar.name if retomar else None},
+         "total_acoes": len(acoes_do_plano), "retomada_de": retomar.name if retomar else None,
+         "produtos_nao_encontrados": snapshot.get("produtos_nao_encontrados", [])},
     )
 
     destino = aplicar_acoes_universal(
         provider_obj, acoes_do_plano, plano_arquivo=planos[-1].name,
         snapshot_arquivo=caminho_snap.name, log=log, retomar=retomar,
         antes_produtos=_antes_do_snapshot(snapshot), progresso_cada=100, diario=diario,
-        cancelado=cancelado, tamanho_lote=tamanho_lote, pausa_lote=pausa_lote, resolver=resolver
+        cancelado=cancelado, tamanho_lote=tamanho_lote, pausa_lote=pausa_lote, resolver=resolver,
+        produtos_ignorados={int(p["produto_id"]) for p in snapshot.get("produtos_nao_encontrados", [])},
     )
     log(f"Diário da aplicação: {destino}")
     return destino
@@ -777,53 +800,85 @@ def gerar_snapshot_universal(provider, *, log: Callable[[str], None] = print) ->
     }
 
 
-def gerar_snapshot_parcial(provider, ids_produtos: list) -> dict:
-    """Snapshot cirúrgico do Bling: só os produtos que o plano toca.
+def gerar_snapshot_parcial(
+    provider, ids_produtos: list, *, snapshot_arquivo: Path | None = None,
+    consultar_ausentes: bool = False, dry_run: bool = False, log: Callable[[str], None] = print,
+) -> dict:
+    """Recorta o cache Bling, com até 50 consultas excepcionais opcionais.
 
-    O estado "antes" só é necessário para rollback/resumo dos produtos
-    movidos/arquivados — ler o catálogo inteiro (listagem geral + 1 paginação
-    por categoria) custava milhares de requisições antes do primeiro PUT.
+    Cache antigo só é aceito por escolha explícita do operador.
+    Dry-run estima a sonda e os GETs faltantes sem consultar a API.
     Marcado `parcial` para não ser confundido com um snapshot de inventário.
     """
     from wago.taxonomia.inventario import normalizar_categoria, normalizar_produto
-
     from wago.marketplaces.base import NaoEncontrado
+    from wago.marketplaces.bling_provider import MAX_TENTATIVAS
 
-    try:
-        categorias = [normalizar_categoria(c) for c in provider.listar_categorias()]
-    except NaoEncontrado as exc:
-        raise NaoEncontrado(exc.status, f"Snapshot: GET /categorias/produtos — {exc.mensagem}", exc.corpo) from exc
+    fonte, cache = provider.carregar_snapshot_cache(snapshot_arquivo)
+    categorias = [normalizar_categoria({
+        "id": c["id"], "name": c.get("nome"),
+        "parent": c.get("pai_id", c.get("parent_id")),
+    }) for c in cache["categorias"]]
+    ids = {int(pid) for pid in ids_produtos}
+    encontrados = {int(p["id"]): p for p in provider.listar_produtos(somente_cache=True, snapshot_arquivo=fonte)
+                   if int(p["id"]) in ids}
+    ausentes = sorted(ids - encontrados.keys())
+    estimadas = 1 + len(ausentes) if consultar_ausentes else 0
+    maximas = estimadas * (MAX_TENTATIVAS + 1)
+    if ausentes and not consultar_ausentes:
+        raise ValueError(f"Snapshot local sem {len(ausentes)} produto(s) do plano: {', '.join(map(str, ausentes[:10]))}. Atualize o inventário; nenhuma chamada à API foi feita.")
+    if consultar_ausentes and len(ausentes) > 50:
+        raise ValueError(f"Snapshot: {len(ausentes)} consultas excepcionais; {estimadas} requisições estimadas ({maximas} com retries). Limite: 50 excepcionais. Revise o plano/cache; nenhuma chamada à API foi feita.")
+    falhas = []
+    if consultar_ausentes and not dry_run:
+        provider.verificar_conectividade()
+        for pid in ausentes:
+            try:
+                encontrados[pid] = provider.obter_produto(pid)
+            except NaoEncontrado as exc:
+                mensagem = f"Snapshot: GET /produtos/{pid} — Produto não encontrado no Bling — {exc.mensagem}"
+                log(mensagem)
+                falhas.append({"produto_id": pid, "motivo": "Produto não encontrado no Bling",
+                               "erro": str(exc), "em": datetime.now().isoformat(timespec="seconds")})
     produtos = []
-    for pid in ids_produtos:
-        try:
-            p = provider.obter_produto(pid)
-        except NaoEncontrado as exc:
-            raise NaoEncontrado(exc.status, f"Snapshot: GET /produtos/{pid} — {exc.mensagem}", exc.corpo) from exc
+    for p in encontrados.values():
         # canônico → formato do normalizador ("categorias" → "categories")
         produtos.append(normalizar_produto({
             "id": p["id"], "name": p.get("nome"),
             "categories": p.get("categorias"), "published": p.get("publicado"),
+            "variants": [{"sku": sku} for sku in p.get("skus") or [p.get("sku")] if sku],
         }))
     return {
         "versao": 1,
         "parcial": True,
         "gerado_em": datetime.now().isoformat(timespec="seconds"),
         "store_id": provider.nome,
+        "fonte_snapshot": str(fonte),
+        "snapshot_gerado_em": cache.get("gerado_em"),
+        "requisicoes_api_estimadas": estimadas,
+        "requisicoes_api_maximas": maximas,
+        "ausentes_cache": ausentes,
+        "produtos_nao_encontrados": falhas,
         "categorias": categorias,
         "produtos": produtos,
     }
 
 
-def _snapshot_antes(provider_obj, provider: str, acoes: list[dict], resolver, log):
+def _snapshot_antes(provider_obj, provider: str, acoes: list[dict], resolver, log, *, snapshot_arquivo=None):
     """Escolhe o tipo de snapshot pré-escrita: cirúrgico (Bling) ou completo."""
+    from wago.taxonomia.inventario import salvar_snapshot
+
     if provider == "bling":
         ids_afetados = {
             resolver.resolver_acao(a)["produto"]
             for a in acoes
             if a["acao"] in ("mover_produto", "arquivar_produto")
         }
-        log(f"Snapshot cirúrgico: {len(ids_afetados)} produto(s) do plano + categorias...")
-        snapshot = gerar_snapshot_parcial(provider_obj, sorted(ids_afetados))
+        log(f"Snapshot via cache: {len(ids_afetados)} produto(s) do plano + categorias; sonda e até 50 GETs excepcionais.")
+        opcoes = {"snapshot_arquivo": snapshot_arquivo} if snapshot_arquivo is not None else {}
+        snapshot = gerar_snapshot_parcial(provider_obj, sorted(ids_afetados), consultar_ausentes=True, log=log, **opcoes)
+        log(f"  Snapshot: {snapshot['requisicoes_api_estimadas']} requisição(ões) estimada(s); máximo API com retries: {snapshot['requisicoes_api_maximas']}.")
+        log(f"  Fonte: {snapshot['fonte_snapshot']} · gerado em: {snapshot['snapshot_gerado_em']}")
         carimbo = snapshot["gerado_em"].replace(":", "").replace("-", "")
         caminho = salvar_snapshot(snapshot, TAXONOMIA_SNAPSHOTS / f"antes-bling-{carimbo}.json")
         return snapshot, caminho
@@ -848,6 +903,7 @@ def aplicar_acoes_universal(
     tamanho_lote: int = 50,
     pausa_lote: float = 30,
     resolver=None,
+    produtos_ignorados: set[int] | None = None,
 ) -> Path:
     """Executa ações isoladamente usando AplicadorUniversal (provider-agnostic).
 
@@ -943,6 +999,7 @@ def aplicar_acoes_universal(
         tem_produtos_fn = getattr(provider, "categoria_tem_produtos", None)
     else:
         cats_fn = tem_produtos_fn = None
+    ignorados = {str(pid) for pid in produtos_ignorados or ()}
     no_lote = 0
 
     ok = falhas = puladas = 0
@@ -978,7 +1035,10 @@ def aplicar_acoes_universal(
                 break
             no_lote = 0
         item: dict[str, Any] = {"seq": acao["seq"], "acao": acao["acao"], "em": datetime.now().isoformat(timespec="seconds")}
-        if acao["acao"] == "excluir" and acao.get("categoria") in verificacoes_falhas:
+        if bling and str(acao.get("produto")) in ignorados:
+            item.update(status="pulada", produto=acao["produto"], erro="Produto não encontrado no Bling (404 no snapshot)")
+            puladas += 1
+        elif acao["acao"] == "excluir" and acao.get("categoria") in verificacoes_falhas:
             item.update(status="pulada", erro="verificação de categoria vazia falhou: exclusão não executada")
             puladas += 1
         else:

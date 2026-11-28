@@ -213,6 +213,8 @@ class BlingClient:
                     self.limiter.aguardar_429(resposta.headers, tentativa)
                     tentativa += 1
                     continue
+                if status == 404:
+                    raise NaoEncontrado(status, f"{metodo} {url} — {self._mensagem(corpo)}", corpo)
                 raise self._erro(status, corpo)
 
             return _desembrulhar(_corpo_json(resposta))
@@ -373,7 +375,48 @@ class BlingProvider(BaseMarketplaceProvider):
             _dicionario(self.client.requisitar("GET", f"/produtos/{id}"))
         )
 
-    def listar_produtos(self) -> list[Produto]:
+    def verificar_conectividade(self) -> None:
+        try:
+            self.client.requisitar("GET", "/produtos", params={"limite": 1, "pagina": 1})
+        except (ErroAutenticacao, NaoEncontrado) as exc:
+            url = f"{self.client.url_base}/produtos?limite=1&pagina=1"
+            raise type(exc)(exc.status, f"Conectividade Bling: GET {url} — {exc.mensagem}", exc.corpo) from exc
+
+    @staticmethod
+    def carregar_snapshot_cache(caminho=None):
+        from datetime import datetime
+        from pathlib import Path
+        import json
+        from wago.config import TAXONOMIA, TAXONOMIA_SNAPSHOTS
+
+        explicito = caminho is not None
+        if not explicito:
+            arquivos = [*TAXONOMIA_SNAPSHOTS.glob("snapshot-bling-*.json"),
+                        *(TAXONOMIA / "normalizados").glob("snapshot-bling-normalizado-*.json")]
+            if not arquivos:
+                raise ValueError("Nenhum snapshot Bling local. Atualize o inventário ou informe --snapshot; nenhuma chamada à API foi feita.")
+            caminho = max(arquivos, key=lambda p: p.stat().st_mtime)
+            if datetime.now().timestamp() - caminho.stat().st_mtime >= 3600:
+                raise ValueError(f"Cache Bling antigo: {caminho}. Atualize o inventário ou selecione explicitamente com --snapshot; sem fallback para API.")
+        caminho = Path(caminho)
+        try:
+            dados = json.loads(caminho.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Não foi possível ler snapshot Bling {caminho}: {type(exc).__name__}") from exc
+        if not isinstance(dados, dict):
+            raise ValueError(f"Formato de snapshot inválido: {caminho}")
+        plataforma = dados.get("provider") or dados.get("store_id")
+        legado_bling = caminho.name.startswith("snapshot-bling-normalizado-") and plataforma is None
+        if plataforma != "bling" and not legado_bling:
+            raise ValueError(f"Snapshot não identificado como Bling: {caminho}")
+        if dados.get("parcial") or any(not isinstance(dados.get(k), list) for k in ("produtos", "categorias")):
+            raise ValueError(f"Snapshot incompleto ou inválido: {caminho}")
+        for campo in ("produtos", "categorias"):
+            if any(not isinstance(item, dict) or item.get("id") is None for item in dados[campo]):
+                raise ValueError(f"IDs inválidos em {campo} do snapshot {caminho}")
+        return caminho, dados
+
+    def listar_produtos(self, *, somente_cache: bool = False, snapshot_arquivo=None) -> list[Produto]:
         """Produtos do catálogo com as categorias de cada um.
 
         A listagem do Bling v3 não inclui `categoria`/`categorias`. O mapa é
@@ -389,20 +432,14 @@ class BlingProvider(BaseMarketplaceProvider):
         1. Listar produtos geral (sem categoria) - apenas IDs e dados básicos
         2. Mapeamento por categoria em lote usando paginação otimizada
         """
-        from wago.config import TAXONOMIA_SNAPSHOTS
-        import json
-        from datetime import datetime
-
         # Primeiro, tenta carregar de snapshot se disponível (mais rápido)
-        snapshot_files = sorted(TAXONOMIA_SNAPSHOTS.glob("snapshot-bling-*.json"))
-        if snapshot_files:
+        try:
             # Verifica se o snapshot é recente (menos de 1 hora)
-            latest_snapshot = snapshot_files[-1]
-            mod_time = datetime.fromtimestamp(latest_snapshot.stat().st_mtime)
-            if (datetime.now() - mod_time).total_seconds() < 3600:
-                snapshot = json.loads(latest_snapshot.read_text(encoding="utf-8"))
-                if "produtos" in snapshot and snapshot["produtos"]:
-                    return snapshot["produtos"]
+            _, snapshot = self.carregar_snapshot_cache(snapshot_arquivo)
+            return snapshot["produtos"]
+        except ValueError:
+            if somente_cache or snapshot_arquivo is not None:
+                raise
 
         # Estratégia alternativa: listagem geral + mapeamento por categoria.
         # A listagem geral captura também produtos sem categoria, que ficam

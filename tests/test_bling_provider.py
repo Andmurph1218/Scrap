@@ -63,6 +63,85 @@ def _client(respostas):
     return BlingClient(auth, session=sessao, limiter=limiter), sessao, auth, limiter
 
 
+@pytest.fixture
+def cache_bling(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr("wago.config.TAXONOMIA_SNAPSHOTS", tmp_path / "snapshots")
+    monkeypatch.setattr("wago.config.TAXONOMIA", tmp_path)
+    pasta = tmp_path / "normalizados"
+    pasta.mkdir()
+    caminho = pasta / "snapshot-bling-normalizado-teste.json"
+    dados = {"gerado_em": "2026-11-28T10:00:00", "categorias": [],
+             "produtos": [{"id": 7, "nome": "Produto", "sku": "SKU", "categorias": [5], "publicado": True}]}
+    caminho.write_text(json.dumps(dados), encoding="utf-8")
+    return caminho
+
+
+def test_listar_produtos_somente_cache_nao_chama_http(cache_bling):
+    client, sessao, auth, limiter = _client([])
+    produtos = BlingProvider(client).listar_produtos(somente_cache=True)
+    assert produtos[0]["sku"] == "SKU"
+    assert produtos[0]["categorias"] == [5]
+    assert sessao.chamadas == []
+    assert limiter.adquiridas == auth.renovacoes == 0
+
+
+def test_cache_ausente_nao_faz_fallback_para_api(cache_bling):
+    client, sessao, _, _ = _client([])
+    with pytest.raises(ValueError, match="snapshot"):
+        BlingProvider(client).listar_produtos(somente_cache=True, snapshot_arquivo=cache_bling.parent / "ausente.json")
+    assert sessao.chamadas == []
+
+
+def test_cache_antigo_exige_escolha_explicita(cache_bling):
+    import os
+
+    os.utime(cache_bling, (1, 1))
+    client, sessao, _, _ = _client([])
+    provider = BlingProvider(client)
+    with pytest.raises(ValueError, match="--snapshot"):
+        provider.listar_produtos(somente_cache=True)
+    assert provider.listar_produtos(somente_cache=True, snapshot_arquivo=cache_bling)[0]["id"] == 7
+    assert sessao.chamadas == []
+
+
+@pytest.mark.parametrize("alteracao", [{"parcial": True}, {"store_id": "nuvemshop"}, {"produtos": None}])
+def test_cache_invalido_nao_chama_api(cache_bling, alteracao):
+    import json
+
+    dados = json.loads(cache_bling.read_text(encoding="utf-8"))
+    dados.update(alteracao)
+    cache_bling.write_text(json.dumps(dados), encoding="utf-8")
+    client, sessao, _, _ = _client([])
+    with pytest.raises(ValueError):
+        BlingProvider(client).listar_produtos(somente_cache=True, snapshot_arquivo=cache_bling)
+    assert sessao.chamadas == []
+
+
+@pytest.mark.parametrize("endpoint", ["/produtos/123456", "/categorias/produtos"])
+def test_404_informa_url_exata(endpoint):
+    client, sessao, _, _ = _client([Resp(404, {"error": {"description": "Não encontrado."}})])
+    with pytest.raises(NaoEncontrado) as erro:
+        client.requisitar("GET", endpoint)
+    assert "GET " + sessao.chamadas[0]["url"] in str(erro.value)
+
+
+def test_sonda_conectividade_usa_apenas_um_produto():
+    client, sessao, _, _ = _client([Resp(200, {"data": [{"id": 7}]})])
+    BlingProvider(client).verificar_conectividade()
+    assert len(sessao.chamadas) == 1
+    assert sessao.chamadas[0]["params"] == {"limite": 1, "pagina": 1}
+
+
+@pytest.mark.parametrize("status,erro", [(404, NaoEncontrado), (401, ErroAutenticacao)])
+def test_sonda_falha_clara_antes_do_snapshot(status, erro):
+    client, sessao, _, _ = _client([Resp(status, {}) for _ in range(2)])
+    with pytest.raises(erro, match="Conectividade.*GET.*produtos"):
+        BlingProvider(client).verificar_conectividade()
+    assert len(sessao.chamadas) <= 2
+
+
 def test_requisitar_inclui_bearer_e_desembrulha_data():
     client, sessao, _auth, _limiter = _client([Resp(200, {"data": [{"id": 1}]})])
     assert client.requisitar("GET", "/categorias/produtos") == [{"id": 1}]

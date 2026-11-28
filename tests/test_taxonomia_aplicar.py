@@ -474,39 +474,159 @@ class BlingFake:
         self.cats = [c for c in self.cats if c["id"] != cid]
 
 
-@pytest.mark.parametrize("etapa,endpoint", [
-    ("categorias", "GET /categorias/produtos"),
-    ("produto", "GET /produtos/11"),
-])
-def test_snapshot_parcial_404_informa_endpoint(etapa, endpoint):
-    from wago.marketplaces.base import NaoEncontrado
+def test_aplicacao_bling_usa_mapping_do_plano(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from wago.taxonomia import modelo
 
-    class Provider(BlingFake):
-        def listar_categorias(self):
-            if etapa == "categorias":
-                raise NaoEncontrado(404, "Não encontrado.")
-            return super().listar_categorias()
+    alvo = "termopares-e-termoresistencias"
+    planos = tmp_path / "planos"
+    planos.mkdir()
+    fases = {fase: [] for fase in aplicar.ORDEM}
+    fases["mover"] = [{"acao": "mover_produto", "produto": 11, "para": [alvo], "seq": 1}]
+    (planos / "plano-bling-teste.json").write_text(json.dumps({"provider": "bling", "fases": fases}))
+    (tmp_path / "bling_mapping.json").write_text(json.dumps({alvo: 14852985}))
+    (tmp_path / "bling_mapping_real.json").write_text(json.dumps({"termopares e termoresistências": 14852985}))
+    monkeypatch.setattr(modelo, "TAXONOMIA", tmp_path)
+    monkeypatch.setattr(modelo, "carregar_aprovada", lambda: {"nos": [{"id_alvo": alvo}]})
+    monkeypatch.setattr("wago.config.STATE", tmp_path)
+    monkeypatch.setattr("wago.marketplaces.criar_provider", lambda _: SimpleNamespace(client=SimpleNamespace(limiter=SimpleNamespace())))
+
+    class SnapshotAlcancado(Exception):
+        pass
+
+    def snapshot(provider, ids, **kwargs):
+        assert list(ids) == [11]
+        raise SnapshotAlcancado
+
+    monkeypatch.setattr(aplicar, "gerar_snapshot_parcial", snapshot)
+    with pytest.raises(SnapshotAlcancado):
+        aplicar.tax_aplicar_provider("bling")
+
+
+@pytest.fixture
+def snapshot_bling_local(tmp_path):
+    caminho = tmp_path / "bling_snapshot.json"
+    caminho.write_text(json.dumps({
+        "store_id": "bling", "gerado_em": "2026-11-28T10:00:00",
+        "categorias": [{"id": 7, "nome": "Sensores", "pai_id": 6}],
+        "produtos": [{"id": 11, "nome": "Sensor", "sku": "SKU11", "categorias": [7], "publicado": True},
+                     {"id": 12, "nome": "Relé", "skus": ["SKU12"], "categorias": [], "publicado": False}],
+    }), encoding="utf-8")
+    return caminho
+
+
+def test_snapshot_parcial_bling_nao_varre_catalogo(snapshot_bling_local):
+    from wago.marketplaces.bling_provider import BlingProvider
+
+    class Provider(BlingProvider):
+        gets = listas_prods = listas_cats = 0
 
         def obter_produto(self, pid):
-            raise NaoEncontrado(404, "Não encontrado.")
+            self.gets += 1
+            raise AssertionError("GET individual proibido no snapshot")
 
-    prov = Provider()
-    with pytest.raises(NaoEncontrado) as erro:
-        aplicar.gerar_snapshot_parcial(prov, [11, 12])
-    assert endpoint in str(erro.value)
-    assert "snapshot" in str(erro.value).lower()
-    assert prov.puts == 0
+        def listar_produtos(self, **kwargs):
+            self.listas_prods += 1
+            return super().listar_produtos(**kwargs)
 
+        def listar_categorias(self):
+            self.listas_cats += 1
+            raise AssertionError("Categorias devem vir do mesmo cache")
 
-def test_snapshot_parcial_bling_nao_varre_catalogo():
-    prov = BlingFake()
-    snap = aplicar.gerar_snapshot_parcial(prov, [11, 12])
-    assert prov.listas_prods == 0          # sem varredura completa
-    assert prov.gets == 2                  # 1 GET por produto do plano
-    assert prov.listas_cats == 1           # categorias listadas 1 vez
+    prov = Provider(None)
+    snap = aplicar.gerar_snapshot_parcial(prov, [11, 12], snapshot_arquivo=snapshot_bling_local)
+    assert prov.listas_prods == 1          # sem varredura completa
+    assert prov.gets == 0                  # nenhum GET por produto do plano
+    assert prov.listas_cats == 0           # categorias lidas do cache
     assert snap["parcial"] is True
     assert {p["id"] for p in snap["produtos"]} == {11, 12}
     assert snap["produtos"][0]["categorias"] == [7]  # "antes" capturado de verdade
+    assert snap["produtos"][0]["skus"] == ["SKU11"]
+    assert snap["produtos"][1]["publicado"] is False
+    assert snap["categorias"][0]["nome"] == "Sensores"
+    assert snap["categorias"][0]["parent_id"] == 6
+    assert snap["fonte_snapshot"] == str(snapshot_bling_local)
+
+
+def test_snapshot_falta_produto_interrompe_sem_consultar_api(snapshot_bling_local):
+    from wago.marketplaces.bling_provider import BlingProvider
+
+    with pytest.raises(ValueError, match="999"):
+        aplicar.gerar_snapshot_parcial(BlingProvider(None), [11, 999], snapshot_arquivo=snapshot_bling_local)
+
+
+def test_snapshot_fallback_404_continua_e_registra(snapshot_bling_local):
+    from wago.marketplaces.base import NaoEncontrado
+    from wago.marketplaces.bling_provider import BlingProvider
+
+    class Provider(BlingProvider):
+        chamadas = []
+
+        def verificar_conectividade(self):
+            self.chamadas.append("conectividade")
+
+        def obter_produto(self, pid):
+            self.chamadas.append(int(pid))
+            if int(pid) == 99:
+                raise NaoEncontrado(404, "GET /produtos/99 — Não encontrado.")
+            return {"id": int(pid), "nome": "Produto novo", "categorias": [7]}
+
+    provider = Provider(None)
+    logs = []
+    snap = aplicar.gerar_snapshot_parcial(provider, [11, 99, 100], snapshot_arquivo=snapshot_bling_local,
+                                         consultar_ausentes=True, log=logs.append)
+    assert provider.chamadas == ["conectividade", 99, 100]
+    assert {p["id"] for p in snap["produtos"]} == {11, 100}
+    assert snap["produtos_nao_encontrados"][0]["produto_id"] == 99
+    assert snap["produtos_nao_encontrados"][0]["motivo"] == "Produto não encontrado no Bling"
+    assert any("Snapshot: GET /produtos/99" in linha for linha in logs)
+    assert snap["requisicoes_api_estimadas"] == 3
+    assert snap["requisicoes_api_maximas"] < 500
+
+
+def test_snapshot_muitos_ausentes_bloqueia_antes_da_sonda(snapshot_bling_local):
+    from wago.marketplaces.bling_provider import BlingProvider
+
+    with pytest.raises(ValueError, match="51.*excepcionais"):
+        aplicar.gerar_snapshot_parcial(BlingProvider(None), list(range(100, 151)),
+                                      snapshot_arquivo=snapshot_bling_local, consultar_ausentes=True)
+
+
+def test_snapshot_dry_run_estima_sonda_e_fallback_sem_http(snapshot_bling_local):
+    from wago.marketplaces.bling_provider import BlingProvider
+
+    snap = aplicar.gerar_snapshot_parcial(BlingProvider(None), [11, 99], snapshot_arquivo=snapshot_bling_local,
+                                         consultar_ausentes=True, dry_run=True)
+    assert snap["requisicoes_api_estimadas"] == 2
+    assert snap["requisicoes_api_maximas"] == 12
+    assert snap["ausentes_cache"] == [99]
+    assert snap["produtos_nao_encontrados"] == []
+
+
+def test_snapshot_34532_produtos_zero_http(snapshot_bling_local):
+    from wago.marketplaces.bling_provider import BlingProvider
+
+    dados = json.loads(snapshot_bling_local.read_text(encoding="utf-8"))
+    dados["produtos"] = [{"id": i, "nome": "Teste", "categorias": [7]} for i in range(1, 34533)]
+    snapshot_bling_local.write_text(json.dumps(dados), encoding="utf-8")
+    snapshot = aplicar.gerar_snapshot_parcial(BlingProvider(None), list(range(1, 34533)), snapshot_arquivo=snapshot_bling_local)
+    assert len(snapshot["produtos"]) == 34532
+    assert snapshot["requisicoes_api_estimadas"] == 0
+    simulacao = aplicar.gerar_snapshot_parcial(BlingProvider(None), list(range(1, 34533)),
+                                              snapshot_arquivo=snapshot_bling_local,
+                                              consultar_ausentes=True, dry_run=True)
+    assert simulacao["requisicoes_api_estimadas"] == 1
+    assert simulacao["requisicoes_api_maximas"] == 6
+
+
+def test_snapshot_cinquenta_excecoes_fica_abaixo_de_500(snapshot_bling_local):
+    from wago.marketplaces.bling_provider import BlingProvider
+
+    snapshot = aplicar.gerar_snapshot_parcial(BlingProvider(None), list(range(100, 150)),
+                                            snapshot_arquivo=snapshot_bling_local,
+                                            consultar_ausentes=True, dry_run=True)
+    assert snapshot["requisicoes_api_estimadas"] == 51
+    assert snapshot["requisicoes_api_maximas"] == 306
 
 
 def test_verificar_vazia_bling_usa_sonda_barata():
