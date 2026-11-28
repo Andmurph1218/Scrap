@@ -146,10 +146,12 @@ def test_lote_resumo_e_relatorio(ctx):
 def test_falta_informacao_nao_recebe_categoria(ctx, tmp_path, monkeypatch):
     monkeypatch.setattr(cl, "TAXONOMIA", tmp_path)
     tax, _ = ctx
-    (tmp_path / "arquivar.json").write_text(json.dumps({
+    from wago.taxonomia.arquivamentos import carregar, salvar
+
+    salvar("nuvemshop", {
         "1": {"motivo": cl.MOTIVO_FALTA_INFORMACAO},
         "9": {"motivo": "marcado pelo operador"},
-    }), encoding="utf-8")
+    }, tmp_path / "arquivar.json")
     snap = {"produtos": [_prod(1, "Rele 24V", cats=[10]), _prod(2, "Disjuntor 10A")]}
     res = {r["produto_id"]: r for r in cl.classificar_lote(snap, tax, decisoes={"1": "reles"})}
     assert res[1]["categoria_id"] is None and res[1]["falta_informacao"] is True
@@ -159,7 +161,7 @@ def test_falta_informacao_nao_recebe_categoria(ctx, tmp_path, monkeypatch):
         {"produto_id": 2, "fora_do_ramo": True, "fora_do_ramo_motivo": "espremedor"},
         {"produto_id": 1, "fora_do_ramo": True, "fora_do_ramo_motivo": "nao deve sobrescrever"},
     ])
-    gravado = json.loads((tmp_path / "arquivar.json").read_text(encoding="utf-8"))
+    gravado = carregar("nuvemshop", tmp_path / "arquivar.json")
     assert gravado["1"]["motivo"] == cl.MOTIVO_FALTA_INFORMACAO
     assert gravado["9"]["motivo"] == "marcado pelo operador"
     assert gravado["2"]["motivo"] == "espremedor"

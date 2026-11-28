@@ -147,7 +147,7 @@ def test_tax_aplicar_bling_dry_run_with_plano(monkeypatch, capsys, tmp_path):
     # Mock do caminho TAXONOMIA/ planos
     planos_dir = tmp_path / "planos"
     planos_dir.mkdir()
-    plano_file = planos_dir / "plano-20261119100000.json"
+    plano_file = planos_dir / "plano-bling-20261119100000.json"
     plano_file.write_text(json.dumps(plano_dummy), encoding="utf-8")
 
     # Mock da TAXONOMIA para apontar para nosso diretório temporário
@@ -235,7 +235,7 @@ def test_tax_aplicar_bling_dry_run_rejeita_reparentar(monkeypatch, capsys, tmp_p
     # Mock do caminho TAXONOMIA/ planos
     planos_dir = tmp_path / "planos"
     planos_dir.mkdir()
-    plano_file = planos_dir / "plano-teste.json"
+    plano_file = planos_dir / "plano-bling-teste.json"
     plano_file.write_text(json.dumps(plano_com_reparentar), encoding="utf-8")
 
     monkeypatch.setattr("wago.taxonomia.modelo.TAXONOMIA", tmp_path)

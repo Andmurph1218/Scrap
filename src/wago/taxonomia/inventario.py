@@ -115,7 +115,7 @@ def carregar_snapshot(caminho: Path) -> dict:
 
 
 def ultimo_snapshot() -> Path | None:
-    arquivos = sorted(TAXONOMIA_SNAPSHOTS.glob("snapshot-*.json"))
+    arquivos = sorted(TAXONOMIA_SNAPSHOTS.glob("snapshot-[0-9]*.json"))
     return arquivos[-1] if arquivos else None
 
 

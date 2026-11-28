@@ -2,7 +2,7 @@
 
 Sobreposições gravadas pelo operador (nunca alteram o arquivo de classificação):
 - decisoes.json         {produto_id: id_alvo}       → camada "humano" da próxima classificação
-- arquivar.json         {produto_id: {...}}         → sugestão de arquivamento na Fase 4
+- arquivar.json         {provider: [ids], detalhes} → sugestão de arquivamento na Fase 4
 - propostas_status.json {chave: {status, id_alvo}}  → propostas da IA aprovadas/rejeitadas
 """
 
@@ -71,8 +71,10 @@ def _decisoes_brutas() -> dict:
     return _ler(arq_decisoes())
 
 
-def arquivar() -> dict[str, dict]:
-    return _ler(arq_arquivar())
+def arquivar(provider: str = "nuvemshop") -> dict[str, dict]:
+    from wago.taxonomia.arquivamentos import carregar
+
+    return carregar(provider, arq_arquivar())
 
 
 def propostas_status() -> dict[str, dict]:
@@ -266,6 +268,8 @@ def pendentes(filtros: dict[str, Any]) -> dict[str, Any]:
 def resolver_ids(params: dict[str, Any]) -> list[int]:
     """IDs explícitos ou "todos os filtrados" (o filtro é reaplicado na hora da execução)."""
     if params.get("filtro") is not None:
+        if params.get("provider") == "bling":
+            return bling_ids_por_filtro(params["filtro"])
         dados = ultima_classificacao()
         if not dados:
             return []
@@ -566,7 +570,7 @@ def _resumo_classificacao(dados: dict, st: dict, provider: str) -> dict:
         "pendentes": pend,
         "fora_do_ramo": sum(1 for r in resultados if r.get("fora_do_ramo")),
         "decididos": len(decisoes()) if provider != "bling" else 0,
-        "arquivar": len(arquivar()) if provider != "bling" else 0,
+        "arquivar": len(arquivar(provider)),
         "bloqueados": bloqueados,
         "pendentes_por_raiz": por_raiz,
         "ia": {k: (dados.get("ia") or {}).get(k) for k in
@@ -792,13 +796,16 @@ def acao_desfazer(params: dict[str, Any], log: Callable[[str], None] = print) ->
 
 
 def acao_arquivar(params: dict[str, Any], log: Callable[[str], None] = print) -> int:
+    from wago.taxonomia.arquivamentos import salvar
+
+    provider = params.get("provider", "nuvemshop")
     ids = resolver_ids(params)
     if not ids:
         raise ErroTaxonomia(400, "Nenhum produto selecionado.")
-    arq = arquivar()
+    arq = arquivar(provider)
     agora = datetime.now().isoformat(timespec="seconds")
     if params.get("marcar", True):
-        dados = ultima_classificacao() or {"resultados": []}
+        dados = ultima_classificacao(provider) or {"resultados": []}
         resultados = dados.get("resultados", [])
         motivo = {r.get("produto_id"): r.get("fora_do_ramo_motivo") for r in resultados}
         revisao_cadastral = params.get("motivo") == MOTIVO_FALTA_INFORMACAO
@@ -815,7 +822,7 @@ def acao_arquivar(params: dict[str, Any], log: Callable[[str], None] = print) ->
         for pid in ids:
             arq.pop(str(pid), None)
         log(f"{len(ids)} produto(s) desmarcado(s) do arquivamento.")
-    _gravar(arq_arquivar(), arq)
+    salvar(provider, arq, arq_arquivar())
     return len(ids)
 
 

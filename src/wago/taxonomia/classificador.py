@@ -428,17 +428,11 @@ def _marcar_folha_utilidades(
     return resultado
 
 
-def ids_falta_informacao() -> set[str]:
+def ids_falta_informacao(provider: str = "nuvemshop") -> set[str]:
     """Produtos que o operador tirou da classificação até o cadastro ser revisado."""
-    caminho = TAXONOMIA / "arquivar.json"
-    if not caminho.exists():
-        return set()
-    try:
-        bruto = json.loads(caminho.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return set()
-    if not isinstance(bruto, dict):
-        return set()
+    from wago.taxonomia.arquivamentos import carregar
+
+    bruto = carregar(provider, TAXONOMIA / "arquivar.json")
     return {
         str(k) for k, v in bruto.items()
         if isinstance(v, dict) and v.get("motivo") == MOTIVO_FALTA_INFORMACAO
@@ -460,6 +454,7 @@ def classificar_lote(
     snapshot: dict, tax: dict, *, decisoes: dict[str, str] | None = None,
     wago_por_sku: dict[str, str] | None = None, cancelado: Callable[[], bool] | None = None,
     progresso: Callable[[int, int], None] | None = None,
+    provider: str = "nuvemshop",
 ) -> list[dict]:
     indice = IndiceTaxonomia.criar(tax)
     folhas_fora = {
@@ -477,7 +472,7 @@ def classificar_lote(
     for n in tax["nos"]:
         if n.get("nuvemshop_id") and n["id_alvo"] in folhas_fora:
             loja_fora[int(n["nuvemshop_id"])] = n["id_alvo"]
-    falta = ids_falta_informacao()
+    falta = ids_falta_informacao(provider)
     resultados = []
     total = len(snapshot["produtos"])
     for n, prod in enumerate(snapshot["produtos"], 1):
@@ -769,21 +764,16 @@ def classificar_com_ia(
     return info
 
 
-def sincronizar_arquivar(resultados: list[dict]) -> int:
+def sincronizar_arquivar(resultados: list[dict], provider: str = "nuvemshop") -> int:
     """Grava em arquivar.json quem a classificação marcou como fora do ramo.
 
     Marcas do operador ("marcado pelo operador" e "falta_informacao") são mantidas.
     A revisão cadastral não é reescrita por um fora_do_ramo da classificação anterior.
     """
+    from wago.taxonomia.arquivamentos import carregar, salvar
+
     caminho = TAXONOMIA / "arquivar.json"
-    atual: dict = {}
-    if caminho.exists():
-        try:
-            bruto = json.loads(caminho.read_text(encoding="utf-8"))
-            if isinstance(bruto, dict):
-                atual = bruto
-        except (OSError, ValueError):
-            atual = {}
+    atual = carregar(provider, caminho)
     agora = datetime.now().isoformat(timespec="seconds")
     novo = {
         k: v for k, v in atual.items()
@@ -798,11 +788,7 @@ def sincronizar_arquivar(resultados: list[dict]) -> int:
             continue
         novo[chave] = {"em": agora, "motivo": r.get("fora_do_ramo_motivo") or "fora do ramo"}
         n += 1
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    tmp = caminho.with_suffix(".tmp")
-    tmp.write_text(json.dumps(novo, ensure_ascii=False, indent=1), encoding="utf-8")
-    from wago.taxonomia.motor_universal import replace_robusto
-    replace_robusto(tmp, caminho)
+    salvar(provider, novo, caminho)
     return n
 
 
@@ -888,6 +874,7 @@ def _executar_classificacao(snapshot: dict, snap_nome: str, tax: dict, *,
     resultados = classificar_lote(
         snapshot, tax, decisoes=carregar_decisoes(), wago_por_sku=categorias_wago_por_sku(),
         cancelado=cancelado, progresso=lambda n, t: log(f"  {n}/{t}"),
+        provider="bling" if prefixo == "classificacao-bling" else "nuvemshop",
     )
     if cancelado and cancelado():
         log("Classificação cancelada antes de gravar; resultado anterior preservado.")

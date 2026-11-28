@@ -351,6 +351,8 @@ def relatorio_plano(plano: dict, amostra: int = 8) -> str:
     if plano["exclusoes_bloqueadas"]:
         linhas += ["", f"## Exclusões bloqueadas ({len(plano['exclusoes_bloqueadas'])})"]
         linhas += [f"- {a['nome']} (id {a['categoria']}): {a['motivo_bloqueio']}" for a in plano["exclusoes_bloqueadas"][:amostra * 2]]
+    if plano.get("arquivamentos_ignorados"):
+        linhas += ["", plano["arquivamentos_ignorados"]["resumo_provider"], plano["arquivamentos_ignorados"]["mensagem"]]
     return "\n".join(linhas) + "\n"
 
 
@@ -383,8 +385,10 @@ def executar_plano_dry_run_bling(*, log: Callable[[str], None] = print, verboso:
 
     nos = {n["id_alvo"]: n for n in tax["nos"]}
     decisoes = carregar_decisoes()
-    arq_arquivar = pasta / "arquivar.json"
-    arquivar = json.loads(arq_arquivar.read_text(encoding="utf-8")) if arq_arquivar.exists() else {}
+    from wago.taxonomia.arquivamentos import filtrar_para_plano, snapshot_local
+
+    fonte_snapshot, snapshot = snapshot_local("bling")
+    arquivar, ignorados = filtrar_para_plano("bling", {p["id"] for p in snapshot["produtos"]})
 
     fases: dict[str, list[dict]] = {k: [] for k in
                                     ("criar", "renomear", "reparentar", "mover", "arquivar", "verificar", "excluir")}
@@ -427,16 +431,25 @@ def executar_plano_dry_run_bling(*, log: Callable[[str], None] = print, verboso:
         "gerado_em": datetime.now().isoformat(timespec="seconds"),
         "taxonomia_versao": tax.get("versao"),
         "provider": "bling",
+        "snapshot_fonte": str(fonte_snapshot),
+        "arquivamentos_ignorados": ignorados,
         "fases": fases,
         "resumo": {
             "criar": 0, "renomear": 0, "reparentar": 0, "mover": len(fases["mover"]),
             "arquivar": len(fases["arquivar"]), "excluir": 0, "exclusoes_bloqueadas": 0,
             "produtos_nao_planejados": 0, "total_acoes": seq, "chamadas_api_estimadas": seq,
+            "arquivamentos_ignorados": ignorados["total"],
         },
     }
     destino = pasta / "planos" / f"plano-bling-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
     destino.parent.mkdir(parents=True, exist_ok=True)
     destino.write_text(json.dumps(plano, ensure_ascii=False, indent=1), encoding="utf-8")
+    destino.with_suffix(".md").write_text(
+        f"# Plano Bling\n\nMover: {len(fases['mover'])} · Arquivar: {len(fases['arquivar'])}\n\n{ignorados['resumo_provider']}\n\n{ignorados['mensagem']}\n",
+        encoding="utf-8",
+    )
+    log(ignorados["resumo_provider"])
+    log(ignorados["mensagem"])
     if verboso:
         log(f"Plano Bling: mover {len(fases['mover'])} · arquivar {len(fases['arquivar'])} · {seq} ação(ões)"
             + (f" · {sem_mapping} produto(s) sem categoria no mapping" if sem_mapping else ""))
@@ -455,7 +468,7 @@ def executar_plano_dry_run(*, log: Callable[[str], None] = print, verboso: bool 
 
     tax = modelo.exigir_taxonomia_aprovada()
     pasta = modelo.TAXONOMIA
-    arquivos = sorted(pasta.glob("classificacao-*.json"), key=lambda p: p.stat().st_mtime)
+    arquivos = sorted(pasta.glob("classificacao-[0-9]*.json"), key=lambda p: p.stat().st_mtime)
     if not arquivos:
         raise SystemExit("Nenhuma classificação encontrada. Rode `taxonomia classificar` primeiro.")
     classificacao = json.loads(arquivos[-1].read_text(encoding="utf-8"))
@@ -467,10 +480,17 @@ def executar_plano_dry_run(*, log: Callable[[str], None] = print, verboso: bool 
             f"Classificação gerada com a taxonomia v{classificacao.get('taxonomia_versao')}, "
             f"mas a aprovada é v{tax.get('versao')}. Rode `taxonomia classificar` antes do plano."
         )
-    arq_arquivar = pasta / "arquivar.json"
-    arquivar = json.loads(arq_arquivar.read_text(encoding="utf-8")) if arq_arquivar.exists() else {}
-    plano = gerar_plano(tax, carregar_snapshot(ultimo_snapshot()), classificacao,
+    from wago.taxonomia.arquivamentos import filtrar_para_plano
+
+    snapshot = carregar_snapshot(ultimo_snapshot())
+    arquivar, ignorados = filtrar_para_plano("nuvemshop", {p["id"] for p in snapshot["produtos"]})
+    plano = gerar_plano(tax, snapshot, classificacao,
                         decisoes=carregar_decisoes(), arquivar=arquivar)
+    plano["provider"] = "nuvemshop"
+    plano["arquivamentos_ignorados"] = ignorados
+    plano["resumo"]["arquivamentos_ignorados"] = ignorados["total"]
+    log(ignorados["resumo_provider"])
+    log(ignorados["mensagem"])
     destino = pasta / "planos" / f"plano-{datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
     destino.parent.mkdir(parents=True, exist_ok=True)
     destino.write_text(json.dumps(plano, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -658,10 +658,13 @@ def tax_aplicar_provider(
     if provider not in ("nuvemshop", "bling"):
         raise SystemExit(f"Provider inválido: {provider}. Use 'nuvemshop' ou 'bling'.")
 
-    planos = sorted((modelo.TAXONOMIA / "planos").glob("plano-*.json"), key=lambda p: p.stat().st_mtime)
+    padrao = "plano-bling-*.json" if provider == "bling" else "plano-[0-9]*.json"
+    planos = sorted((modelo.TAXONOMIA / "planos").glob(padrao), key=lambda p: p.stat().st_mtime)
     if not planos:
         raise SystemExit("Nenhum plano encontrado. Rode `taxonomia plano` primeiro.")
     plano = json.loads(planos[-1].read_text(encoding="utf-8"))
+    if plano.get("provider", provider) != provider:
+        raise ValueError(f"Plano não pertence ao provider {provider}")
     acoes = [a for fase in ORDEM for a in plano["fases"][fase]]
 
     # Valida plano para o provider (Bling não aceita reparentar)

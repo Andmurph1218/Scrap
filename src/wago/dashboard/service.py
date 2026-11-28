@@ -659,6 +659,10 @@ class Painel:
                     raise ErroPainel(400, "Selecione uma categoria.")
                 params["id_alvo"] = str(id_alvo)
         elif operacao == "tax-arquivar":
+            provider = dados.get("provider", "nuvemshop")
+            if provider not in ("nuvemshop", "bling"):
+                raise ErroPainel(400, "Provider inválido para arquivamento.")
+            params["provider"] = provider
             params["marcar"] = _bool(dados.get("marcar"), "marcar", True)
             if dados.get("motivo") == "falta_informacao":
                 params["motivo"] = "falta_informacao"
