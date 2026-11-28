@@ -26,6 +26,56 @@ from wago.dashboard.store import Store  # noqa: E402
 from wago.images import baixar_imagens_lote  # noqa: E402
 
 
+def test_stepper_conclui_apenas_revisao_do_plano_atual():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node necessário para validar o JavaScript do painel")
+    html = (ROOT / "src/wago/dashboard/static/index.html").read_text(encoding="utf-8")
+    codigo = html[html.index("    function pintarStepper("):html.index("    let motorTimer")]
+    ambiente = '''
+        const assert = require('node:assert/strict');
+        const M = {}, nos = {};
+        const numeroBr = String, escapar = String, formatarDataHora = String;
+        function $(id) {
+          return nos[id] ||= {
+            classList: {toggle(k,v) { this[k] = v; }},
+            querySelector(k) { return this[k] ||= {}; }, setAttribute() {}
+          };
+        }
+    '''
+    verificacao = '''
+        const c = {arquivo:'atual.json',pendentes:1876,bloqueados:2388,auto:34291};
+        const p = {existe:true,classificacao:'atual.json',arquivo:'plano.json',
+          revisao:{concluida:true},resumo:{total_acoes:31903,mover:31903,arquivar:0,produtos_nao_planejados:4264}};
+        pintarStepper({},c,true,'94',p);
+        assert.equal(M.planoRevisado,true);
+        assert.equal(nos['#m-passo-3'].classList.feito,true);
+        assert.equal(nos['#m-passo-3'].querySelector('.passo-agora').textContent,'Concluída');
+        assert.equal(nos['#m-passo-4'].classList.atual,true);
+        assert.match(nos['#m-passo-3-meta'].innerHTML,/fora do plano/);
+        pintarStepper({},{...c,arquivo:'nova.json'},true,'94',p);
+        assert.equal(M.planoRevisado,false);
+        assert.equal(nos['#m-passo-3'].classList.feito,false);
+    '''
+    subprocess.run([node, "-e", ambiente + codigo + verificacao], check=True, capture_output=True, text=True)
+
+
+def test_registro_externo_concluido_nao_entra_na_fila_e_preserva_historico(tmp_path):
+    store = Store(tmp_path / "dashboard.sqlite")
+    store.criar_execucao("antiga", "tax-inventario-bling", "{}")
+    store.fechar_execucao("antiga", status="falha", registros=0, mensagem="429", codigo=1, arquivos="[]")
+    for _ in range(2):
+        store.registrar_execucao_externa("inventario", "tax-inventario-bling", registros=36167,
+                                        mensagem="CLI: 785 chamadas, 14 retries tratados", parametros='{"origem":"cli"}', arquivos="[]")
+    assert store.execucao_ativa() is None
+    assert store.obter_execucao("antiga")["status"] == "falha"
+    assert store.obter_execucao("inventario")["status"] == "concluida"
+    assert len(store.listar_execucoes()) == 2
+
+
 def test_funil_conta_cada_sku_pelo_status_do_catalogo(_catalogo_isolado):
     from wago.state import (
         catalogo,

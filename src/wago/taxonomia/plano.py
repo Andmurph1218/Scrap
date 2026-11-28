@@ -367,7 +367,7 @@ def executar_plano_dry_run_bling(*, log: Callable[[str], None] = print, verboso:
     """
     from wago.config import STATE
     from wago.taxonomia import modelo
-    from wago.taxonomia.classificador import MOTIVO_FALTA_INFORMACAO, carregar_decisoes
+    from wago.taxonomia.classificador import MOTIVO_FALTA_INFORMACAO, STATUS_AUTO, carregar_decisoes
 
     tax = modelo.exigir_taxonomia_aprovada()
     pasta = modelo.TAXONOMIA
@@ -388,17 +388,34 @@ def executar_plano_dry_run_bling(*, log: Callable[[str], None] = print, verboso:
     from wago.taxonomia.arquivamentos import filtrar_para_plano, snapshot_local
 
     fonte_snapshot, snapshot = snapshot_local("bling")
-    arquivar, ignorados = filtrar_para_plano("bling", {p["id"] for p in snapshot["produtos"]})
+    if classificacao.get("snapshot") and classificacao["snapshot"] != fonte_snapshot.name:
+        raise SystemExit("Classificação Bling não corresponde ao inventário atual; atualize a classificação antes do plano.")
+    presentes = {str(p["id"]) for p in snapshot["produtos"]}
+    arquivar, ignorados = filtrar_para_plano("bling", {int(pid) for pid in presentes})
 
     fases: dict[str, list[dict]] = {k: [] for k in
                                     ("criar", "renomear", "reparentar", "mover", "arquivar", "verificar", "excluir")}
     sem_mapping = 0
     seq = 0
     ja_planejados: set[str] = set()
+    ausentes = []
+    pendentes_fora = 0
+    from wago.taxonomia.confirmacoes_bling import bloqueados_historicos
+    bloqueados = bloqueados_historicos()
+    bloqueados_fora = []
 
     for r in classificacao.get("resultados") or []:
         pid = r.get("produto_id")
         if not pid or str(pid) in ja_planejados or str(pid) in arquivar:
+            continue
+        if str(pid) not in presentes:
+            ausentes.append(int(pid))
+            continue
+        if int(pid) in bloqueados:
+            bloqueados_fora.append(int(pid))
+            continue
+        if str(pid) not in decisoes and r.get("status") != STATUS_AUTO:
+            pendentes_fora += 1
             continue
         alvo = decisoes.get(str(pid)) or r.get("categoria_id")
         if not alvo or alvo not in bling_mapping or alvo not in nos:
@@ -409,7 +426,8 @@ def executar_plano_dry_run_bling(*, log: Callable[[str], None] = print, verboso:
         fases["mover"].append({
             "acao": "mover_produto", "produto": int(pid), "nome": r.get("nome", ""),
             "de": [], "para": [alvo], "categoria_nome": nos[alvo]["nome"],
-            "origem": r.get("origem", "regras"), "confianca": r.get("confianca", 0),
+            "origem": "humano" if str(pid) in decisoes else r.get("origem", "regras"),
+            "confianca": 1.0 if str(pid) in decisoes else r.get("confianca", 0),
             "endpoint": f"PUT /produtos/{pid}", "payload": {"categorias": [{"id": alvo}], "situacao": "A"},
             "seq": seq,
         })
@@ -432,12 +450,19 @@ def executar_plano_dry_run_bling(*, log: Callable[[str], None] = print, verboso:
         "taxonomia_versao": tax.get("versao"),
         "provider": "bling",
         "snapshot_fonte": str(fonte_snapshot),
+        "snapshot_antes": str(fonte_snapshot),
+        "classificacao": arquivos[-1].name,
+        "revisao": {"concluida": bool(seq) and ignorados["orfaos"] == 0,
+                    "escopo": "itens_do_plano", "pendentes_fora_plano": pendentes_fora,
+                    "produtos_ausentes": sorted(set(ausentes)),
+                    "bloqueados_fora_plano": sorted(set(bloqueados_fora))},
         "arquivamentos_ignorados": ignorados,
         "fases": fases,
         "resumo": {
             "criar": 0, "renomear": 0, "reparentar": 0, "mover": len(fases["mover"]),
             "arquivar": len(fases["arquivar"]), "excluir": 0, "exclusoes_bloqueadas": 0,
-            "produtos_nao_planejados": 0, "total_acoes": seq, "chamadas_api_estimadas": seq,
+            "produtos_nao_planejados": pendentes_fora + len(ausentes) + sem_mapping + len(bloqueados_fora),
+            "total_acoes": seq, "chamadas_api_estimadas": seq * 2 + 1,
             "arquivamentos_ignorados": ignorados["total"],
         },
     }

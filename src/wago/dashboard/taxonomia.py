@@ -731,11 +731,23 @@ def resumo_plano(provider: str = "nuvemshop") -> dict[str, Any]:
         return {"existe": False}
     plano = json.loads(planos[-1].read_text(encoding="utf-8"))
     bruto = plano.get("resumo") or {}
+    revisao = dict(plano.get("revisao") or {})
+    if provider == "bling" and revisao.get("concluida"):
+        from wago.taxonomia.classificador import _ultimo_snapshot_bling
+
+        atual = ultima_classificacao("bling") or {}
+        snapshot = _ultimo_snapshot_bling()
+        revisao["concluida"] = bool(snapshot and snapshot.name == Path(plano.get("snapshot_fonte") or "").name
+                                    and plano.get("classificacao") == atual.get("_arquivo")
+                                    and not atual.get("parcial"))
     return {
         "existe": True,
         "arquivo": planos[-1].name,
         "gerado_em": plano.get("gerado_em"),
         "taxonomia_versao": plano.get("taxonomia_versao"),
+        "classificacao": plano.get("classificacao"),
+        "snapshot_fonte": plano.get("snapshot_fonte"),
+        "revisao": revisao,
         "resumo": {chave: int(bruto.get(chave) or 0) for chave in _CHAVES_RESUMO_PLANO},
     }
 

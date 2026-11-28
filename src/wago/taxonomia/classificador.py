@@ -678,7 +678,7 @@ def agrupar_propostas(resultados: list[dict]) -> list[dict]:
 def classificar_com_ia(
     resultados: list[dict], snapshot: dict, tax: dict, controle: Any, *,
     lote: int = 25, limite: int | None = None, log: Callable[[str], None] = print,
-    ao_lote: Callable[[dict], None] | None = None,
+    ao_lote: Callable[[dict], None] | None = None, somente_cache: bool = False,
 ) -> dict[str, Any]:
     """Envia à IA só os produtos em revisão (exceto decisões humanas). Cache salvo a cada lote.
 
@@ -711,6 +711,9 @@ def classificar_com_ia(
         else:
             a_enviar.append(prod)
     restantes = len(a_enviar)
+    info["sem_cache"] = restantes
+    if somente_cache:
+        a_enviar = []
     if limite:
         a_enviar = a_enviar[:limite]
     info["lotes_total"] = -(-len(a_enviar) // lote)
@@ -849,14 +852,15 @@ def _tax_bling() -> dict:
 
 def executar_classificacao_bling(*, sem_ia: bool = True, log: Callable[[str], None] = print,
                                  cancelado: Callable[[], bool] | None = None,
-                                 aviso_cota: Callable[[dict], None] | None = None) -> dict[str, Path]:
+                                 aviso_cota: Callable[[dict], None] | None = None,
+                                 somente_cache_ia: bool = False) -> dict[str, Path]:
     caminho_snap = _ultimo_snapshot_bling()
     if not caminho_snap:
         raise SystemExit("Nenhum snapshot Bling em data/taxonomia/normalizados/.")
     return _executar_classificacao(
         _carregar_snapshot_bling(caminho_snap), caminho_snap.name, _tax_bling(),
         prefixo="classificacao-bling", sem_ia=sem_ia, log=log,
-        cancelado=cancelado, aviso_cota=aviso_cota, sincronizar=False,
+        cancelado=cancelado, aviso_cota=aviso_cota, sincronizar=False, somente_cache_ia=somente_cache_ia,
     )
 
 
@@ -864,7 +868,7 @@ def _executar_classificacao(snapshot: dict, snap_nome: str, tax: dict, *,
                             prefixo: str, sem_ia: bool, log: Callable[[str], None],
                             cancelado: Callable[[], bool] | None,
                             aviso_cota: Callable[[dict], None] | None,
-                            sincronizar: bool = True) -> dict[str, Path]:
+                            sincronizar: bool = True, somente_cache_ia: bool = False) -> dict[str, Path]:
     from wago.taxonomia.ia import ControleCota, obter_provedor
 
     provedor = None if sem_ia else obter_provedor()
@@ -911,7 +915,7 @@ def _executar_classificacao(snapshot: dict, snap_nome: str, tax: dict, *,
             resultados, snapshot, tax, controle, log=log,
             lote=int(env("IA_LOTE", "25") or 25),
             limite=int(env("IA_MAX_PRODUTOS_POR_EXECUCAO", "0") or 0) or None,
-            ao_lote=ao_lote,
+            ao_lote=ao_lote, somente_cache=somente_cache_ia,
         )
     resumo = gravar(ia_info, parcial=False)
     if sincronizar:

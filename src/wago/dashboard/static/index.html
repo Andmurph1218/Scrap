@@ -1087,7 +1087,7 @@
     .passo.feito .passo-num { background: var(--verde); border-color: var(--verde); color: #fff; }
     .passo.feito .passo-trilho { background: var(--verde); opacity: 0.55; }
     .passo.atual .passo-num { color: var(--plat); border-color: var(--plat); box-shadow: 0 0 0 4px var(--plat-fraco); }
-    .passo.atual .passo-agora { display: inline-block; }
+    .passo.atual .passo-agora, .passo.feito .passo-agora { display: inline-block; }
     .passo.pendente .passo-titulo { color: var(--tinta-2); }
 
     button.carregando { opacity: 0.85 !important; cursor: progress; }
@@ -2368,7 +2368,7 @@
         const carregando = b.id === M.opBotao;
         const soNuvem = bling && b.hasAttribute("data-so-nuvem");
         b.classList.toggle("carregando", carregando);
-        b.disabled = carregando || Boolean(M.execucao) || soNuvem;
+        b.disabled = carregando || Boolean(M.execucao) || soNuvem || (bling && b.id === "m-aplicar" && !M.planoRevisado);
         if (!b.dataset.dica) b.dataset.dica = b.title;
         b.title = soNuvem ? "Disponível só na Nuvemshop. No Bling esta etapa roda por script." : b.dataset.dica;
       });
@@ -3081,7 +3081,8 @@
           ${c.ia && c.ia.lotes_total ? `<br>IA ${escapar(c.ia.provedor || "")}: lote ${c.ia.lotes_feitos || 0}/${c.ia.lotes_total}` : ""}
           ${c.desatualizada ? `<br><span class="badge ambar">gerada com a taxonomia v${c.taxonomia_versao}: rode Classificar</span>` : ""}</div>`
         : `<div class="rotulo titulo">${icone.grafico} ${plat} · Classificação</div><div class="meta">Nenhuma classificação ainda.</div>`;
-      pintarStepper(t, c, bling, pctAuto);
+      M.plano = await api(`/api/taxonomia/plano?provider=${provider}`).catch(() => null);
+      pintarStepper(t, c, bling, pctAuto, M.plano);
       pintarBotoesOp();
       $("#m-cancelar").disabled = !M.execucao;
       $("#m-cota-cancelar").disabled = !M.execucao || M.execucao.operacao !== "tax-aplicar-bling";
@@ -3156,16 +3157,18 @@
       if ($("#m-log-scroll").checked) el.scrollTop = el.scrollHeight;
     }
 
-    function pintarStepper(t, c, bling, pctAuto) {
+    function pintarStepper(t, c, bling, pctAuto, plano) {
       const bloq = Number((c && c.bloqueados) || 0);
+      const planoRevisado = Boolean(bling && plano?.revisao?.concluida && plano.classificacao === c?.arquivo);
+      M.planoRevisado = planoRevisado;
       const feito = bling
-        ? [true, Boolean(c), Boolean(c) && Number(c.pendentes || 0) === 0 && bloq === 0, false]
+        ? [true, Boolean(c && !c.parcial), planoRevisado, false]
         : [Boolean(t.aprovada), Boolean(c && !c.parcial && !c.desatualizada), Boolean(c && !c.parcial && c.pendentes === 0), false];
       const metas = bling ? [
         `Snapshot via API do Bling · ${numeroBr(t.total_categorias || 0)} categorias.`,
         c ? `${numeroBr(c.auto)} automáticos (${pctAuto}%) · ${escapar(formatarDataHora(c.gerada_em))}.` : "Sem classificação do Bling.",
-        c ? `<strong>${numeroBr(c.pendentes)}</strong> pendente(s) na tabela${bloq ? ` · ${numeroBr(bloq)} bloqueado(s)` : ""}. No fim, gere o plano.` : "Classifique antes de revisar.",
-        "Gere o plano e aplique no Bling pela fila, como na Nuvemshop.",
+        planoRevisado ? `Revisão concluída para os <strong>${numeroBr(plano.resumo.total_acoes)}</strong> itens do plano. ${numeroBr(plano.resumo.produtos_nao_planejados)} produto(s) fora do plano continuam na tabela para revisão.` : c ? `<strong>${numeroBr(c.pendentes)}</strong> pendente(s) na tabela${bloq ? ` · ${numeroBr(bloq)} bloqueado(s)` : ""}. No fim, gere o plano.` : "Classifique antes de revisar.",
+        plano?.existe ? `<strong>${numeroBr(plano.resumo.mover)}</strong> movimentações · ${numeroBr(plano.resumo.arquivar)} arquivamentos.<br>${escapar(plano.arquivo)} · ${escapar(formatarDataHora(plano.gerado_em))}. Aplicação gradual com confirmação.` : "Gere o plano e aplique no Bling pela fila, como na Nuvemshop.",
       ] : [
         t.aprovada ? `Taxonomia v${escapar(t.versao)} aprovada por ${escapar(t.aprovado_por)}.` : "Sem taxonomia aprovada: leia o inventário.",
         c ? `${numeroBr(c.auto)} automáticos (${pctAuto}%)${c.desatualizada ? " · <strong>desatualizada</strong>, rode de novo" : ""}.` : "Nenhuma classificação ainda.",
@@ -3178,6 +3181,7 @@
         li.classList.toggle("feito", ok);
         li.classList.toggle("atual", i === atual);
         li.classList.toggle("pendente", !ok && i !== atual);
+        li.querySelector(".passo-agora").textContent = ok ? "Concluída" : "Próximo";
         li.querySelector(".passo-num").textContent = ok ? "✓" : String(i + 1);
         li.setAttribute("aria-current", i === atual ? "step" : "false");
         $(`#m-passo-${i + 1}-meta`).innerHTML = metas[i];

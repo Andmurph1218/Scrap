@@ -7,6 +7,19 @@ from contextlib import contextmanager
 from wago.taxonomia import modelo
 
 
+def bloqueados_historicos() -> set[int]:
+    ids = set()
+    for caminho in (modelo.TAXONOMIA / "lotes").glob("lote-*.json"):
+        produtos = json.loads(caminho.read_text(encoding="utf-8")).get("produtos") or []
+        if isinstance(produtos, dict):
+            itens = produtos.get("erro", []) + produtos.get("ignorado_variacao_invalida", [])
+        else:
+            itens = [p for p in produtos if p.get("status") == "erro" or
+                     (p.get("status") == "pulado" and "Variedura" in p.get("erro", ""))]
+        ids.update(int(p["produto"]) for p in itens if p.get("produto"))
+    return ids - set(confirmados())
+
+
 def _categorias(valores):
     return sorted({int(v["id"] if isinstance(v, dict) else v) for v in valores})
 

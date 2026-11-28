@@ -190,6 +190,12 @@ def test_ia_classifica_so_pendentes_aplica_regras_e_usa_cache(pasta):
     info2 = cl.classificar_com_ia(res2, SNAP, tax, ia.ControleCota(prov2, log=lambda m: None), log=lambda m: None)
     assert info2["do_cache"] == 3 and prov2.prompts == []
     assert {r["produto_id"]: r for r in res2}[2]["status"] == cl.STATUS_AUTO
+    novo = {**SNAP, "produtos": SNAP["produtos"] + [{"id": 5, "nome": "Item novo", "categorias": [], "skus": []}]}
+    res3 = cl.classificar_lote(novo, tax)
+    info3 = cl.classificar_com_ia(res3, novo, tax, ia.ControleCota(prov2, log=lambda m: None),
+                                 somente_cache=True, log=lambda m: None)
+    assert info3["do_cache"] == 3 and info3["sem_cache"] == 1 and info3["enviados"] == 0
+    assert prov2.prompts == []
 
 
 def test_cota_no_meio_do_lote_pausa_e_conclui(pasta):

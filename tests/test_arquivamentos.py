@@ -174,6 +174,40 @@ def test_dashboard_e_classificador_preservam_decisoes_do_outro_provider(tmp_path
     assert "1" in carregar("bling")
 
 
+def test_plano_bling_go_live_so_inclui_revisados_presentes(tmp_path, monkeypatch):
+    from wago.taxonomia import plano
+
+    monkeypatch.setattr("wago.taxonomia.classificador.TAXONOMIA", tmp_path)
+
+    monkeypatch.setattr(modelo, "TAXONOMIA", tmp_path)
+    monkeypatch.setattr("wago.config.TAXONOMIA", tmp_path)
+    monkeypatch.setattr("wago.config.STATE", tmp_path)
+    monkeypatch.setattr(modelo, "exigir_taxonomia_aprovada", lambda: {"versao": 1, "nos": [{"id_alvo": "reles", "nome": "Relés"}]})
+    (tmp_path / "normalizados").mkdir()
+    (tmp_path / "normalizados" / "snapshot-bling-normalizado-teste.json").write_text(json.dumps({"store_id": "bling", "categorias": [{"id": 7}], "produtos": [{"id": i} for i in (2, 3, 4)]}), encoding="utf-8")
+    (tmp_path / "bling_mapping.json").write_text('{"reles":7}', encoding="utf-8")
+    (tmp_path / "decisoes.json").write_text('{"4":"reles"}', encoding="utf-8")
+    resultados = [{"produto_id": i, "categoria_id": "reles", "status": "categorizado_auto" if i in (2, 5) else "revisao", "confianca": 0.9 if i in (2, 5) else 0.5} for i in (2, 3, 4, 5)]
+    (tmp_path / "classificacao-bling-teste.json").write_text(json.dumps({"resultados": resultados, "snapshot": "snapshot-bling-normalizado-teste.json"}), encoding="utf-8")
+    saida = plano.executar_plano_dry_run_bling(log=lambda _: None)
+    dados = json.loads(saida["json"].read_text(encoding="utf-8"))
+    assert [a["produto"] for a in dados["fases"]["mover"]] == [2, 4]
+    assert dados["revisao"]["concluida"] is True
+    assert dados["revisao"]["pendentes_fora_plano"] == 1
+    assert dados["revisao"]["produtos_ausentes"] == [5]
+    assert dados["classificacao"] == "classificacao-bling-teste.json"
+    (tmp_path / "lotes").mkdir()
+    (tmp_path / "lotes" / "lote-1.json").write_text(json.dumps({"produtos": {"erro": [{"produto": 2}]}}), encoding="utf-8")
+    saida = plano.executar_plano_dry_run_bling(log=lambda _: None)
+    dados = json.loads(saida["json"].read_text(encoding="utf-8"))
+    assert [a["produto"] for a in dados["fases"]["mover"]] == [4]
+    assert dados["revisao"]["bloqueados_fora_plano"] == [2]
+    from wago.dashboard.taxonomia import resumo_plano
+    assert resumo_plano("bling")["revisao"]["concluida"] is True
+    monkeypatch.setattr("wago.taxonomia.classificador._ultimo_snapshot_bling", lambda: tmp_path / "outro.json")
+    assert resumo_plano("bling")["revisao"]["concluida"] is False
+
+
 def test_filtro_ignora_ids_ausentes_e_preserva_decisao(tmp_path):
     from wago.taxonomia.arquivamentos import salvar, filtrar_para_plano, carregar
 

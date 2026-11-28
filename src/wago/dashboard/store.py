@@ -273,6 +273,21 @@ class Store:
                 (status, _agora(), registros, mensagem, codigo, arquivos, execucao_id),
             )
 
+    def registrar_execucao_externa(self, execucao_id: str, operacao: str, *, registros: int,
+                                   mensagem: str, parametros: str, arquivos: str) -> None:
+        agora = _agora()
+        with self._transacao() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO execucoes (id,operacao,status,inicio,fim,registros,mensagem,parametros,codigo,arquivos) "
+                "VALUES (?,?,'concluida',?,?,?,?,?,0,?)",
+                (execucao_id, operacao, agora, agora, registros, mensagem, parametros, arquivos),
+            )
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO eventos (execucao_id,etapa,nivel,quando,mensagem) VALUES (?,?,'info',?,?)",
+                    (execucao_id, operacao, agora, f"Registro de execução externa concluída (CLI): {mensagem}"),
+                )
+
     def iniciar_etapa(self, execucao_id: str, etapa: str) -> int:
         with self._lock, self._conectar() as conn:
             cur = conn.execute(
