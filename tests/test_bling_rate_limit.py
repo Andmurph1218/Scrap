@@ -26,11 +26,11 @@ def _limiter(por_dia=120_000):
     return limiter, relogio, dormidas
 
 
-def test_espaca_no_minimo_de_034s_entre_requisicoes():
+def test_espaca_no_minimo_de_07s_entre_requisicoes():
     limiter, _relogio, dormidas = _limiter()
     limiter.adquirir()
     limiter.adquirir()
-    assert dormidas == [0.34]
+    assert dormidas == [0.7]
 
 
 def test_espacamento_se_sustenta_com_latencia_entre_requisicoes():
@@ -42,7 +42,7 @@ def test_espacamento_se_sustenta_com_latencia_entre_requisicoes():
         inicios.append(relogio.agora)
         relogio.agora += 0.10  # latência simulada da requisição
     lacunas = [b - a for a, b in zip(inicios, inicios[1:])]
-    assert all(gap >= 0.34 - 1e-9 for gap in lacunas), lacunas
+    assert all(gap >= 0.7 - 1e-9 for gap in lacunas), lacunas
 
 
 def test_cota_diaria_esgotada_levanta_erro_rate_limit():
@@ -121,6 +121,25 @@ def test_retry_after_valido_define_o_atraso():
 
 def test_retry_after_invalido_cai_no_backoff_exponencial():
     limiter, _relogio, dormidas = _limiter()
-    assert limiter.aguardar_429({"Retry-After": "amanhã"}, 0) == 0.34
-    assert limiter.aguardar_429({}, 2) == 1.36
-    assert dormidas == [0.34, 1.36]
+    assert limiter.aguardar_429({"Retry-After": "amanhã"}, 0) == 0.7
+    assert limiter.aguardar_429({}, 2) == 2.8
+    assert dormidas == [0.7, 2.8]
+
+
+def test_desbloquear_preserva_cota_e_outros_dias_contas(tmp_path):
+    hoje = ["2026-11-28"]
+    kwargs = {"banco": tmp_path / "bling.sqlite", "dia": lambda: hoje[0], "dormir": lambda _: None}
+    limiter = RateLimiter(conta="a", por_dia=2, **kwargs)
+    limiter.adquirir()
+    limiter.adquirir(repeticao=True)
+    limiter.bloquear_dia()
+    outra = RateLimiter(conta="b", **kwargs)
+    outra.bloquear_dia()
+    antes = limiter.consumo()
+    limiter.desbloquear_dia()
+    assert limiter.consumo() == {**antes, "bloqueada": False}
+    assert outra.consumo()["bloqueada"] is True
+    with pytest.raises(ErroRateLimit):
+        limiter.adquirir()
+    hoje[0] = "2026-11-29"
+    assert limiter.consumo()["total"] == 0

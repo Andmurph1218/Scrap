@@ -33,6 +33,53 @@ class Sessao:
         return self.respostas.pop(0)
 
 
+def test_contador_http_inclui_retry_e_429_sem_repetir():
+    sessao = Sessao([Resp(500, {}), Resp(429, {})])
+    cliente = BlingClient(Auth(), session=sessao, limiter=Limiter())
+    with pytest.raises(ErroRateLimit):
+        cliente.requisitar("GET", "/produtos")
+    assert cliente.chamadas_http == 2
+    assert cliente.chamadas_por_endpoint == {"GET /produtos": 2}
+    assert cliente.respostas_http == {500: 1, 429: 1}
+    assert len(sessao.chamadas) == 2
+
+
+def test_contador_http_nao_conta_bloqueio_local():
+    class Bloqueado(Limiter):
+        def adquirir(self, **kwargs):
+            raise ErroRateLimit(429, "bloqueio local")
+
+    sessao = Sessao([])
+    cliente = BlingClient(Auth(), session=sessao, limiter=Bloqueado())
+    with pytest.raises(ErroRateLimit):
+        cliente.requisitar("GET", "/produtos")
+    assert cliente.chamadas_http == 0
+    assert not sessao.chamadas
+
+
+def test_inventario_loga_contador_mesmo_ao_falhar(monkeypatch, capsys):
+    from wago.dashboard.service import _acao_tax_inventario_bling
+
+    sessao = Sessao([Resp(200, {"data": []}), Resp(429, {})])
+    cliente = BlingClient(Auth(), session=sessao, limiter=Limiter())
+    provider = BlingProvider(cliente)
+
+    def sem_cache(*args):
+        raise ValueError("sem cache de teste")
+
+    esperas = []
+    monkeypatch.setattr("wago.marketplaces.rate_limit.esperar_cancelavel", lambda segundos, *_: esperas.append(segundos))
+    monkeypatch.setattr(provider, "carregar_snapshot_cache", sem_cache)
+    monkeypatch.setattr("wago.marketplaces.criar_provider", lambda _: provider)
+    with pytest.raises(ErroRateLimit):
+        _acao_tax_inventario_bling({}, lambda: False)
+    assert esperas == [1]
+    saida = capsys.readouterr().out
+    assert "Inventário Bling: HTTP total=2" in saida
+    assert "429: 1" in saida
+    assert "/produtos/" not in saida
+
+
 class Auth:
     def __init__(self):
         self.renovacoes = 0
@@ -162,15 +209,50 @@ def test_requisitar_401_persistente_levanta_erro_de_autenticacao():
     assert auth.renovacoes == 1
 
 
-def test_requisitar_429_pausa_sem_retry_nem_espera():
+def test_requisitar_429_transitorio_espera_e_continua(capsys):
     client, sessao, _auth, limiter = _client([
         Resp(429, {}, {"Retry-After": "2"}),
         Resp(200, {"data": [1]}),
     ])
-    with pytest.raises(ErroRateLimit):
+    assert client.requisitar("GET", "/produtos") == [1]
+    assert len(limiter.esperas) == 1
+    assert len(sessao.chamadas) == 2
+    assert "429 transitório, aguardando 2" in capsys.readouterr().out
+
+
+def test_429_transitorio_tem_teto_de_tres_tentativas():
+    client, sessao, _auth, limiter = _client([Resp(429, {}, {"Retry-After": "1"}) for _ in range(5)])
+    with pytest.raises(ErroRateLimit, match="transitório"):
         client.requisitar("GET", "/produtos")
-    assert limiter.esperas == []
-    assert len(sessao.chamadas) == 1
+    assert len(sessao.chamadas) == 3
+    assert len(limiter.esperas) == 2
+
+
+@pytest.mark.parametrize("headers,corpo,diario,transitorio", [
+    ({"Retry-After": "2", "X-RateLimit-Remaining": "0"}, {}, False, True),
+    ({"retry-after": "2"}, {}, False, True),
+    ({"X-RateLimit-Remaining": "0"}, {"error": {"description": "limite por segundo"}}, False, True),
+    ({"Retry-After": "600", "X-RateLimit-Remaining": "0"}, {"error": {"description": "limite por segundo"}}, False, False),
+    ({"X-RateLimit-Remaining": "0"}, {}, True, False),
+    ({"Retry-After": "2"}, {"error": {"description": "limite diário atingido"}}, True, False),
+    ({"Retry-After": "600"}, {}, False, False),
+    ({"Retry-After": "NaN"}, {}, False, False),
+    ({}, {}, False, False),
+])
+def test_429_so_persiste_bloqueio_quando_indica_diario(tmp_path, headers, corpo, diario, transitorio):
+    from wago.marketplaces.rate_limit import RateLimiter
+
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", dormir=lambda _: None)
+    sessao = Sessao([Resp(429, corpo, headers), Resp(200, {"data": []})])
+    cliente = BlingClient(Auth(), session=sessao, limiter=limiter)
+    if transitorio:
+        assert cliente.requisitar("GET", "/produtos") == []
+    else:
+        with pytest.raises(ErroRateLimit):
+            cliente.requisitar("GET", "/produtos")
+    assert limiter.consumo()["bloqueada"] is diario
+    assert limiter.consumo()["total"] == (2 if transitorio else 1)
+    assert limiter.consumo()["retries"] == int(transitorio)
 
 
 def test_requisitar_429_persistente_levanta_erro_na_primeira_tentativa():
@@ -185,7 +267,7 @@ def test_429_bloqueia_novos_clientes_ate_o_dia_seguinte(tmp_path):
 
     hoje = ["2026-11-25"]
     kwargs = {"banco": tmp_path / "bling.sqlite", "dia": lambda: hoje[0], "dormir": lambda _: None}
-    sessao = Sessao([Resp(429, {}), Resp(200, {"data": []})])
+    sessao = Sessao([Resp(429, {"error": {"description": "limite diário"}}), Resp(200, {"data": []})])
     client = BlingClient(Auth(), session=sessao, limiter=RateLimiter(**kwargs))
     with pytest.raises(ErroRateLimit):
         client.requisitar("GET", "/produtos")

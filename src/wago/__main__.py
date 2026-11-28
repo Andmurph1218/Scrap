@@ -44,6 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    p_reset_cota = sub.add_parser("reset-cota", help="Remove somente o bloqueio local; não zera consumo nem libera cota no Bling")
+    p_reset_cota.add_argument("--provider", choices=["bling"], required=True)
 
     p_discover = sub.add_parser(
         "discover", help="1) Baixa sitemap e grava links de produtos"
@@ -361,7 +363,15 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "discover":
+    if args.command == "reset-cota":
+        from wago.marketplaces.rate_limit import limiter_bling
+
+        consumo = limiter_bling().desbloquear_dia()
+        print(f"Bloqueio local removido em {consumo['dia']}; contadores preservados: "
+              f"total={consumo['total']}, leituras={consumo['leituras']}, escritas={consumo['escritas']}, "
+              f"retries={consumo['retries']}, limite={consumo['limite']}. Não altera limites no Bling.")
+
+    elif args.command == "discover":
         from wago.discover import carregar_links
 
         carregar_links(force_refresh=bool(args.refresh))

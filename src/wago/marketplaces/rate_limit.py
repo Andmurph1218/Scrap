@@ -18,8 +18,8 @@ from collections.abc import Callable, Mapping
 
 from wago.marketplaces.base import ErroRateLimit
 
-#: Espaçamento mínimo entre requisições (1/3 s arredondado, na prática 0.34).
-INTERVALO_MINIMO = 0.34
+#: Espaçamento conservador mínimo entre requisições (na prática ~1.4 req/s).
+INTERVALO_MINIMO = 0.7
 
 #: Janela da cota diária: 24 horas a partir da primeira requisição do processo.
 JANELA_DIARIA = 24 * 60 * 60
@@ -115,6 +115,12 @@ class RateLimiter:
                 con.execute("INSERT OR IGNORE INTO cota_diaria (conta, dia) VALUES (?, ?)", (self.conta, self.dia()))
                 con.execute("UPDATE cota_diaria SET bloqueada=1 WHERE conta=? AND dia=?", (self.conta, self.dia()))
 
+    def desbloquear_dia(self):
+        if self.banco:
+            with closing(sqlite3.connect(self.banco, timeout=30)) as con, con:
+                con.execute("UPDATE cota_diaria SET bloqueada=0 WHERE conta=? AND dia=?", (self.conta, self.dia()))
+        return self.consumo()
+
     def _reservar(self, metodo, repeticao):
         with closing(sqlite3.connect(self.banco, timeout=30)) as con, con:
             con.execute("BEGIN IMMEDIATE")
@@ -167,7 +173,7 @@ class RateLimiter:
         """Dorme o atraso do HTTP 429 e devolve o valor usado.
 
         Respeita `Retry-After` quando ele é um número válido; caso contrário
-        usa o backoff exponencial `0.34 * 2 ** tentativa`.
+        usa o backoff exponencial `0.7 * 2 ** tentativa`.
         """
         atraso = self._atraso_retry_after(headers)
         if atraso is None:
@@ -180,7 +186,7 @@ class RateLimiter:
 
     @staticmethod
     def _atraso_retry_after(headers: Mapping[str, str]) -> float | None:
-        valor = headers.get("Retry-After")
+        valor = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
         if valor is None:
             return None
         try:

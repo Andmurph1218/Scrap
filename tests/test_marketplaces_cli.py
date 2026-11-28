@@ -3,6 +3,20 @@ import pytest
 from wago.__main__ import build_parser, main
 
 
+def test_reset_cota_so_remove_flag_sem_api(tmp_path, monkeypatch, capsys):
+    from wago.marketplaces.rate_limit import RateLimiter
+
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", dormir=lambda _: None)
+    limiter.adquirir()
+    limiter.bloquear_dia()
+    monkeypatch.setattr("wago.marketplaces.rate_limit.limiter_bling", lambda: limiter)
+    monkeypatch.setattr("wago.marketplaces.criar_provider", lambda *_: pytest.fail("sem API no reset"))
+    main(["reset-cota", "--provider", "bling"])
+    assert limiter.consumo()["total"] == 1
+    assert limiter.consumo()["bloqueada"] is False
+    assert "contadores preservados" in capsys.readouterr().out
+
+
 def test_parser_bling_auth_exige_code():
     args = build_parser().parse_args(["bling-auth", "--code", "abc"])
     assert args.command == "bling-auth" and args.code == "abc"

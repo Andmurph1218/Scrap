@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from typing import Any
+import json
+import unicodedata
 
 import requests
 
@@ -30,10 +32,12 @@ from wago.marketplaces.base import (
     Produto,
 )
 from wago.marketplaces.bling_auth import BlingAuth
-from wago.marketplaces.rate_limit import RateLimiter, limiter_bling
+from wago.marketplaces.rate_limit import INTERVALO_MINIMO, RateLimiter, limiter_bling
 
 #: Tentativas totais de uma requisição antes de desistir (429 e 5xx).
 MAX_TENTATIVAS = 5
+MAX_TENTATIVAS_429 = 3
+MAX_ESPERA_429 = 60
 
 #: Tamanho de página usado na paginação (padrão da API do Bling).
 LIMITE_PAGINA = 100
@@ -160,6 +164,9 @@ class BlingClient:
         self.limiter = limiter if limiter is not None else limiter_bling(auth)
         self.timeout = timeout
         self.url_base = url_base.rstrip("/")
+        self.chamadas_http = 0
+        self.chamadas_por_endpoint: dict[str, int] = {}
+        self.respostas_http: dict[int, int] = {}
 
     # ---- HTTP -----------------------------------------------------------
     def requisitar(
@@ -179,9 +186,13 @@ class BlingClient:
         url = f"{self.url_base}{caminho}"
         renovou = False
         tentativa = 1
+        erros_429 = 0
         while tentativa <= MAX_TENTATIVAS:
             headers = self._headers()
             self.limiter.adquirir(metodo=metodo, repeticao=tentativa > 1 or renovou)
+            self.chamadas_http += 1
+            chave = f"{metodo.upper()} {caminho}"
+            self.chamadas_por_endpoint[chave] = self.chamadas_por_endpoint.get(chave, 0) + 1
             try:
                 resposta = self.session.request(
                     metodo,
@@ -194,6 +205,7 @@ class BlingClient:
             except requests.RequestException as exc:
                 raise ErroMarketplace(0, f"falha de rede: {exc.__class__.__name__}") from exc
             status = resposta.status_code
+            self.respostas_http[status] = self.respostas_http.get(status, 0) + 1
 
             if status == 401 and not renovou:
                 # Token expirado: renova e repete sem gastar tentativa.
@@ -204,9 +216,29 @@ class BlingClient:
             if status >= 400:
                 corpo = _corpo_json(resposta)
                 if status == 429:
-                    if isinstance(self.limiter, RateLimiter):
-                        self.limiter.bloquear_dia()
-                    raise ErroRateLimit(429, MSG_LIMITE_ESGOTADO, corpo)
+                    erros_429 += 1
+                    tipo = self._classificar_429(resposta.headers, corpo)
+                    h = {k.lower(): v for k, v in resposta.headers.items()}
+                    consulta = {k: v for k, v in (params or {}).items() if k in ("pagina", "limite", "idCategoria")}
+                    contexto = (f"{metodo} {caminho} {consulta}; Retry-After={h.get('retry-after')}; "
+                                f"Remaining={h.get('x-ratelimit-remaining')}; {self._mensagem(corpo)}")
+                    if tipo == "diario":
+                        if isinstance(self.limiter, RateLimiter):
+                            self.limiter.bloquear_dia()
+                        print(f"429 diário: {contexto}")
+                        raise ErroRateLimit(429, f"429 diário: {metodo} {caminho}", corpo)
+                    if tipo != "transitorio":
+                        print(f"429 indeterminado: {contexto}; interrompido sem bloquear o dia.")
+                        raise ErroRateLimit(429, f"429 indeterminado: {metodo} {caminho}; sem bloqueio diário", corpo)
+                    if erros_429 >= MAX_TENTATIVAS_429 or tentativa >= MAX_TENTATIVAS:
+                        raise ErroRateLimit(429, f"429 transitório persistente: {metodo} {caminho}; tentativas esgotadas", corpo)
+                    atraso = RateLimiter._atraso_retry_after(resposta.headers)
+                    if atraso is None:
+                        atraso = INTERVALO_MINIMO * 2 ** (erros_429 - 1)
+                    print(f"429 transitório, aguardando {atraso:g}s (tentativa {erros_429}/{MAX_TENTATIVAS_429}): {contexto}")
+                    self.limiter.aguardar_429(resposta.headers, erros_429 - 1)
+                    tentativa += 1
+                    continue
                 if 500 <= status < 600:
                     if tentativa >= MAX_TENTATIVAS:
                         raise ErroMarketplace(status, MSG_INSTABILIDADE, corpo)
@@ -221,6 +253,21 @@ class BlingClient:
 
         # Inalcançável: o laço só sai por retorno ou exceção.
         raise ErroMarketplace(500, MSG_INSTABILIDADE)
+
+    @staticmethod
+    def _classificar_429(headers, corpo):
+        texto = unicodedata.normalize("NFKD", json.dumps(corpo, ensure_ascii=False)).encode("ascii", "ignore").decode().lower()
+        if any(t in texto for t in ("daily", "diario", "por dia", "per day", '"period": "day"')):
+            return "diario"
+        atraso = RateLimiter._atraso_retry_after(headers)
+        if atraso is not None and atraso <= MAX_ESPERA_429:
+            return "transitorio"
+        if any(t in texto for t in ("por segundo", "per second", '"period": "second"')):
+            return "transitorio" if atraso is None else "indeterminado"
+        h = {k.lower(): str(v).strip() for k, v in headers.items()}
+        if h.get("x-ratelimit-remaining") == "0":
+            return "diario"
+        return "indeterminado"
 
     def paginar(self, caminho: str, params: dict | None = None) -> Iterator[dict]:
         """Percorre todas as páginas, parando em página vazia ou incompleta."""
@@ -420,9 +467,9 @@ class BlingProvider(BaseMarketplaceProvider):
         """Produtos do catálogo com as categorias de cada um.
 
         A listagem do Bling v3 não inclui `categoria`/`categorias`. O mapa é
-        montado consultando `/produtos?idCategoria=<id>` uma vez por categoria
-        (~1 + N chamadas, independente do tamanho do catálogo), em vez de um
-        GET por produto. Produtos sem categoria ficam com `categorias: []`.
+        montado paginando `/produtos?idCategoria=<id>` para cada categoria,
+        além da paginação geral; o custo depende do tamanho de cada listagem.
+        Não faz GET por produto. Produtos sem categoria ficam com `categorias: []`.
 
         A "Categoria padrão" do Bling (id variável por conta) **não** aparece
         em `/categorias/produtos`; produtos nela ficam com `categorias: []`,

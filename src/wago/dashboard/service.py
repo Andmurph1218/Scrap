@@ -1237,12 +1237,24 @@ def _acao_tax_inventario_bling(params: dict[str, Any], cancelado: Callable[[], b
     if cancelado():
         raise Cancelado()
     provider = criar_provider("bling")
-    categorias = provider.listar_categorias()
-    produtos = []
-    for produto in provider.listar_produtos():
-        if cancelado():
-            raise Cancelado()
-        produtos.append(produto)
+    from wago.marketplaces.rate_limit import RateLimiter, esperar_cancelavel
+
+    cliente = getattr(provider, "client", None)
+    if isinstance(getattr(cliente, "limiter", None), RateLimiter):
+        cliente.limiter.cancelado = cancelado
+    try:
+        esperar_cancelavel(1, cancelado)
+        categorias = provider.listar_categorias()
+        produtos = []
+        for produto in provider.listar_produtos():
+            if cancelado():
+                raise Cancelado()
+            produtos.append(produto)
+    finally:
+        cliente = getattr(provider, "client", None)
+        if cliente is not None:
+            print(f"Inventário Bling: HTTP total={cliente.chamadas_http}; "
+                  f"endpoints={cliente.chamadas_por_endpoint}; respostas={cliente.respostas_http}")
     if cancelado():
         raise Cancelado()
     agora = datetime.now()
