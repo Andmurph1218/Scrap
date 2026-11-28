@@ -787,10 +787,18 @@ def gerar_snapshot_parcial(provider, ids_produtos: list) -> dict:
     """
     from wago.taxonomia.inventario import normalizar_categoria, normalizar_produto
 
-    categorias = [normalizar_categoria(c) for c in provider.listar_categorias()]
+    from wago.marketplaces.base import NaoEncontrado
+
+    try:
+        categorias = [normalizar_categoria(c) for c in provider.listar_categorias()]
+    except NaoEncontrado as exc:
+        raise NaoEncontrado(exc.status, f"Snapshot: GET /categorias/produtos — {exc.mensagem}", exc.corpo) from exc
     produtos = []
     for pid in ids_produtos:
-        p = provider.obter_produto(pid)
+        try:
+            p = provider.obter_produto(pid)
+        except NaoEncontrado as exc:
+            raise NaoEncontrado(exc.status, f"Snapshot: GET /produtos/{pid} — {exc.mensagem}", exc.corpo) from exc
         # canônico → formato do normalizador ("categorias" → "categories")
         produtos.append(normalizar_produto({
             "id": p["id"], "name": p.get("nome"),

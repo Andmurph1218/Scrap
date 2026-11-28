@@ -474,6 +474,30 @@ class BlingFake:
         self.cats = [c for c in self.cats if c["id"] != cid]
 
 
+@pytest.mark.parametrize("etapa,endpoint", [
+    ("categorias", "GET /categorias/produtos"),
+    ("produto", "GET /produtos/11"),
+])
+def test_snapshot_parcial_404_informa_endpoint(etapa, endpoint):
+    from wago.marketplaces.base import NaoEncontrado
+
+    class Provider(BlingFake):
+        def listar_categorias(self):
+            if etapa == "categorias":
+                raise NaoEncontrado(404, "Não encontrado.")
+            return super().listar_categorias()
+
+        def obter_produto(self, pid):
+            raise NaoEncontrado(404, "Não encontrado.")
+
+    prov = Provider()
+    with pytest.raises(NaoEncontrado) as erro:
+        aplicar.gerar_snapshot_parcial(prov, [11, 12])
+    assert endpoint in str(erro.value)
+    assert "snapshot" in str(erro.value).lower()
+    assert prov.puts == 0
+
+
 def test_snapshot_parcial_bling_nao_varre_catalogo():
     prov = BlingFake()
     snap = aplicar.gerar_snapshot_parcial(prov, [11, 12])
