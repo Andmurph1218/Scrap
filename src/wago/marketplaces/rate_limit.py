@@ -129,7 +129,7 @@ class RateLimiter:
             total, bloqueada = con.execute("SELECT total, bloqueada FROM cota_diaria WHERE conta=? AND dia=?", (self.conta, dia)).fetchone()
             limite = con.execute("SELECT limite FROM cota_config WHERE conta=?", (self.conta,)).fetchone()[0]
             if bloqueada or total >= limite:
-                raise ErroRateLimit(429, "cota diária do Bling esgotada")
+                raise ErroRateLimit(429, "cota diária do Bling esgotada", tipo_limite="diario_local")
             leitura = int(metodo.upper() in ("GET", "HEAD", "OPTIONS"))
             con.execute("UPDATE cota_diaria SET total=total+1, leituras=leituras+?, escritas=escritas+?, retries=retries+? WHERE conta=? AND dia=?", (leitura, 1 - leitura, int(repeticao), self.conta, dia))
             self.requisicoes_dia = total + 1
@@ -152,7 +152,7 @@ class RateLimiter:
                 self._inicio_dia = agora
                 self.requisicoes_dia = 0
             if self.requisicoes_dia >= self.por_dia:
-                raise ErroRateLimit(429, "cota diária do Bling esgotada")
+                raise ErroRateLimit(429, "cota diária do Bling esgotada", tipo_limite="diario_local")
 
         if self._ultima is not None:
             espera = max(0.0, self.intervalo - (agora - self._ultima))

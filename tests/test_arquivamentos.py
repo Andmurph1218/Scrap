@@ -192,6 +192,7 @@ def test_plano_bling_go_live_so_inclui_revisados_presentes(tmp_path, monkeypatch
     saida = plano.executar_plano_dry_run_bling(log=lambda _: None)
     dados = json.loads(saida["json"].read_text(encoding="utf-8"))
     assert [a["produto"] for a in dados["fases"]["mover"]] == [2, 4]
+    assert dados["resumo"]["chamadas_api_estimadas"] == 3
     assert dados["revisao"]["concluida"] is True
     assert dados["revisao"]["pendentes_fora_plano"] == 1
     assert dados["revisao"]["produtos_ausentes"] == [5]

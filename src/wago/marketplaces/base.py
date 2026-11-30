@@ -62,6 +62,10 @@ class ErroAutenticacao(ErroMarketplace):
 class ErroRateLimit(ErroMarketplace):
     """Cota diária esgotada ou 429 persistente."""
 
+    def __init__(self, status: int, mensagem: str, corpo: Any = None, *, tipo_limite: str = "indeterminado") -> None:
+        super().__init__(status, mensagem, corpo)
+        self.tipo_limite = tipo_limite
+
 
 class CategoriaComProdutos(ErroMarketplace):
     """Exclusão de categoria bloqueada por vínculo com produtos."""

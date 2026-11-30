@@ -556,7 +556,8 @@ def registrar_ids_criados(arquivo: Path) -> int:
 
 
 def _antes_do_snapshot(snapshot: dict) -> dict[int, dict]:
-    return {p["id"]: {"categories": list(p.get("categorias") or []), "published": bool(p.get("publicado"))}
+    return {p["id"]: {"categories": list(p.get("categorias") or []), "published": bool(p.get("publicado")),
+                       "categorias": list(p.get("categorias") or []), "publicado": p.get("publicado")}
             for p in snapshot["produtos"]}
 
 
@@ -631,6 +632,19 @@ def executar_aplicacao_completa(*, log: Callable[[str], None] = print, retomar: 
 
 
 # ---------------------------------------------------------------- CLI provider-agnostic
+def _registrar_pausa_bling(diario, exc, log):
+    tipo = exc.tipo_limite
+    if tipo in ("diario", "diario_local"):
+        motivo = "Cota diária atingida" if tipo == "diario" else "Limite ou bloqueio diário local atingido"
+    elif tipo == "transitorio":
+        motivo = "429 transitório persistente após as tentativas do cliente"
+    else:
+        motivo = "429 indeterminado; cota diária não confirmada"
+    mensagem = f"{motivo}. O progresso foi salvo. Retomada depende de confirmação do operador."
+    diario.dados.update(status="pausada", tipo_limite=tipo, motivo_pausa=mensagem, erro_pausa=str(exc))
+    log(f"AVISO: {mensagem}")
+
+
 def tax_aplicar_provider(
     provider: str,
     dry_run: bool = False,
@@ -687,10 +701,13 @@ def tax_aplicar_provider(
             ids = [a["produto"] for a in acoes if a["acao"] in ("mover_produto", "arquivar_produto")]
             try:
                 snapshot = gerar_snapshot_parcial(BlingProvider(None), ids, snapshot_arquivo=snapshot_arquivo,
-                                                  consultar_ausentes=True, dry_run=True)
+                                                  ignorar_ausentes=True, dry_run=True)
             except ValueError as exc:
                 raise SystemExit(f"Simulação bloqueada antes de qualquer chamada à API: {exc}") from exc
-            log(f"[DRY-RUN] Snapshot: {snapshot['requisicoes_api_estimadas']} requisições API estimadas (1 sonda + {len(snapshot['ausentes_cache'])} GETs excepcionais).")
+            log(f"[DRY-RUN] Snapshot: {snapshot['requisicoes_api_estimadas']} requisições API estimadas (1 sonda, 0 GETs individuais; {len(snapshot['ausentes_cache'])} ausentes ignorados).")
+            produtos_cache = {p["id"] for p in snapshot["produtos"]}
+            escritas = sum(a["acao"] in ("mover_produto", "arquivar_produto") and a["produto"] in produtos_cache for a in acoes)
+            log(f"[DRY-RUN] Produtos: {escritas} PATCH estimados antes de descontar checkpoints; 0 GETs individuais; sem fallback PUT.")
             log(f"  Máximo API incluindo retries/401: {snapshot['requisicoes_api_maximas']}. Executadas nesta simulação: 0.")
             log(f"  Fonte: {snapshot['fonte_snapshot']} · gerado em: {snapshot['snapshot_gerado_em']}")
             log(f"  {len(snapshot['produtos'])} produto(s) · {len(snapshot['categorias'])} categoria(s). Nenhuma autenticação ou escrita na loja.")
@@ -757,7 +774,8 @@ def tax_aplicar_provider(
             "retomada_de": retomar.name if retomar else None, "ok": 0,
         })
         if isinstance(exc, ErroRateLimit):
-            log("AVISO: Cota diária atingida. O progresso foi salvo. Volte amanhã para retomar.")
+            _registrar_pausa_bling(diario, exc, log)
+            diario.gravar()
         return diario.caminho
 
     acoes_do_plano = [a for fase in ORDEM for a in plano["fases"][fase]]
@@ -806,6 +824,7 @@ def gerar_snapshot_universal(provider, *, log: Callable[[str], None] = print) ->
 def gerar_snapshot_parcial(
     provider, ids_produtos: list, *, snapshot_arquivo: Path | None = None,
     consultar_ausentes: bool = False, dry_run: bool = False, log: Callable[[str], None] = print,
+    ignorar_ausentes: bool = False,
 ) -> dict:
     """Recorta o cache Bling, com até 50 consultas excepcionais opcionais.
 
@@ -826,13 +845,19 @@ def gerar_snapshot_parcial(
     encontrados = {int(p["id"]): p for p in provider.listar_produtos(somente_cache=True, snapshot_arquivo=fonte)
                    if int(p["id"]) in ids}
     ausentes = sorted(ids - encontrados.keys())
-    estimadas = 1 + len(ausentes) if consultar_ausentes else 0
+    if ignorar_ausentes:
+        consultar_ausentes = False
+    estimadas = 1 if ignorar_ausentes else (1 + len(ausentes) if consultar_ausentes else 0)
     maximas = estimadas * (MAX_TENTATIVAS + 1)
-    if ausentes and not consultar_ausentes:
+    if ausentes and not consultar_ausentes and not ignorar_ausentes:
         raise ValueError(f"Snapshot local sem {len(ausentes)} produto(s) do plano: {', '.join(map(str, ausentes[:10]))}. Atualize o inventário; nenhuma chamada à API foi feita.")
     if consultar_ausentes and len(ausentes) > 50:
         raise ValueError(f"Snapshot: {len(ausentes)} consultas excepcionais; {estimadas} requisições estimadas ({maximas} com retries). Limite: 50 excepcionais. Revise o plano/cache; nenhuma chamada à API foi feita.")
     falhas = []
+    if ignorar_ausentes and not dry_run:
+        provider.verificar_conectividade()
+    if ignorar_ausentes:
+        log(f"Snapshot: {len(ausentes)} produto(s) ausente(s) do cache serão ignorados; 0 GETs individuais.")
     if consultar_ausentes and not dry_run:
         provider.verificar_conectividade()
         for pid in ausentes:
@@ -877,9 +902,9 @@ def _snapshot_antes(provider_obj, provider: str, acoes: list[dict], resolver, lo
             for a in acoes
             if a["acao"] in ("mover_produto", "arquivar_produto")
         }
-        log(f"Snapshot via cache: {len(ids_afetados)} produto(s) do plano + categorias; sonda e até 50 GETs excepcionais.")
+        log(f"Snapshot via cache: {len(ids_afetados)} produto(s) do plano + categorias; 1 sonda, 0 GETs individuais; ausentes serão ignorados.")
         opcoes = {"snapshot_arquivo": snapshot_arquivo} if snapshot_arquivo is not None else {}
-        snapshot = gerar_snapshot_parcial(provider_obj, sorted(ids_afetados), consultar_ausentes=True, log=log, **opcoes)
+        snapshot = gerar_snapshot_parcial(provider_obj, sorted(ids_afetados), ignorar_ausentes=True, log=log, **opcoes)
         log(f"  Snapshot: {snapshot['requisicoes_api_estimadas']} requisição(ões) estimada(s); máximo API com retries: {snapshot['requisicoes_api_maximas']}.")
         log(f"  Fonte: {snapshot['fonte_snapshot']} · gerado em: {snapshot['snapshot_gerado_em']}")
         carimbo = snapshot["gerado_em"].replace(":", "").replace("-", "")
@@ -1041,6 +1066,10 @@ def aplicar_acoes_universal(
         if bling and str(acao.get("produto")) in ignorados:
             item.update(status="pulada", produto=acao["produto"], erro="Produto não encontrado no Bling (404 no snapshot)")
             puladas += 1
+        elif (bling and acao["acao"] in ("mover_produto", "arquivar_produto")
+              and acao.get("produto") not in (antes_produtos or {})):
+            item.update(status="pulada", produto=acao["produto"], erro="Produto ausente do snapshot; nenhuma consulta individual ou escrita")
+            puladas += 1
         elif acao["acao"] == "excluir" and acao.get("categoria") in verificacoes_falhas:
             item.update(status="pulada", erro="verificação de categoria vazia falhou: exclusão não executada")
             puladas += 1
@@ -1073,9 +1102,8 @@ def aplicar_acoes_universal(
                     break
                 except ErroRateLimit as exc:
                     if bling:
-                        diario.dados["status"] = "pausada"
                         diario.dados["proxima_seq"] = acao["seq"]
-                        log("AVISO: Cota diária atingida. O progresso foi salvo. Volte amanhã para retomar.")
+                        _registrar_pausa_bling(diario, exc, log)
                         break
                     tentativa_429 += 1
                     if tentativa_429 > 3 or (cancelado and cancelado()):
@@ -1183,7 +1211,8 @@ def _executar_acao_universal(provider, acao: dict, antes_produtos: dict[int, dic
     if tipo == "mover_produto":
         pid = acao["produto"]
         antes = antes_produtos.get(pid, {}) if antes_produtos else {}
-        resultado = provider.atualizar_produto(pid, {"categorias": acao["para"]})
+        atualizar = provider.atualizar_produto_parcial if provider.nome == "bling" else provider.atualizar_produto
+        resultado = atualizar(pid, {"categorias": acao["para"]})
         if provider.nome == "bling":
             from wago.taxonomia.confirmacoes_bling import confirmar
 
@@ -1200,7 +1229,8 @@ def _executar_acao_universal(provider, acao: dict, antes_produtos: dict[int, dic
         pid = acao["produto"]
         antes = antes_produtos.get(pid, {}) if antes_produtos else {}
         payload = {"publicado": False, "categorias": acao.get("categorias", list(antes.get("categorias", [])))}
-        resultado = provider.atualizar_produto(pid, payload)
+        atualizar = provider.atualizar_produto_parcial if provider.nome == "bling" else provider.atualizar_produto
+        resultado = atualizar(pid, payload)
         if provider.nome == "bling":
             depois_prod = resultado or {"id": pid, **payload}
         else:

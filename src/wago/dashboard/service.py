@@ -1303,7 +1303,7 @@ def _acao_tax_aplicar_bling(params: dict[str, Any], cancelado: Callable[[], bool
         raise Cancelado()
     if diario.get("status") == "pausada":
         raise Pausado(
-            "Cota diária atingida. O progresso foi salvo. Volte amanhã para retomar.",
+            diario.get("motivo_pausa") or "Aplicação pausada. Consulte o diário; cota diária não confirmada.",
             registros=int(diario.get("ok") or 0),
         )
     return int(diario.get("ok") or 0)

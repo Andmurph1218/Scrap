@@ -462,7 +462,7 @@ def executar_plano_dry_run_bling(*, log: Callable[[str], None] = print, verboso:
             "criar": 0, "renomear": 0, "reparentar": 0, "mover": len(fases["mover"]),
             "arquivar": len(fases["arquivar"]), "excluir": 0, "exclusoes_bloqueadas": 0,
             "produtos_nao_planejados": pendentes_fora + len(ausentes) + sem_mapping + len(bloqueados_fora),
-            "total_acoes": seq, "chamadas_api_estimadas": seq * 2 + 1,
+            "total_acoes": seq, "chamadas_api_estimadas": seq + 1,
             "arquivamentos_ignorados": ignorados["total"],
         },
     }

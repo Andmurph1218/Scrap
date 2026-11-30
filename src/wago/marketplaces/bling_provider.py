@@ -32,7 +32,7 @@ from wago.marketplaces.base import (
     Produto,
 )
 from wago.marketplaces.bling_auth import BlingAuth
-from wago.marketplaces.rate_limit import INTERVALO_MINIMO, RateLimiter, limiter_bling
+from wago.marketplaces.rate_limit import RateLimiter, limiter_bling
 
 #: Tentativas totais de uma requisição antes de desistir (429 e 5xx).
 MAX_TENTATIVAS = 5
@@ -226,17 +226,17 @@ class BlingClient:
                         if isinstance(self.limiter, RateLimiter):
                             self.limiter.bloquear_dia()
                         print(f"429 diário: {contexto}")
-                        raise ErroRateLimit(429, f"429 diário: {metodo} {caminho}", corpo)
+                        raise ErroRateLimit(429, f"429 diário: {metodo} {caminho}", corpo, tipo_limite=tipo)
                     if tipo != "transitorio":
                         print(f"429 indeterminado: {contexto}; interrompido sem bloquear o dia.")
-                        raise ErroRateLimit(429, f"429 indeterminado: {metodo} {caminho}; sem bloqueio diário", corpo)
+                        raise ErroRateLimit(429, f"429 indeterminado: {metodo} {caminho}; sem bloqueio diário", corpo, tipo_limite=tipo)
                     if erros_429 >= MAX_TENTATIVAS_429 or tentativa >= MAX_TENTATIVAS:
-                        raise ErroRateLimit(429, f"429 transitório persistente: {metodo} {caminho}; tentativas esgotadas", corpo)
+                        raise ErroRateLimit(429, f"429 transitório persistente: {metodo} {caminho}; tentativas esgotadas", corpo, tipo_limite=tipo)
                     atraso = RateLimiter._atraso_retry_after(resposta.headers)
                     if atraso is None:
-                        atraso = INTERVALO_MINIMO * 2 ** (erros_429 - 1)
+                        atraso = 2
                     print(f"429 transitório, aguardando {atraso:g}s (tentativa {erros_429}/{MAX_TENTATIVAS_429}): {contexto}")
-                    self.limiter.aguardar_429(resposta.headers, erros_429 - 1)
+                    self.limiter.aguardar_429({"Retry-After": str(atraso)}, erros_429 - 1)
                     tentativa += 1
                     continue
                 if 500 <= status < 600:
@@ -257,16 +257,14 @@ class BlingClient:
     @staticmethod
     def _classificar_429(headers, corpo):
         texto = unicodedata.normalize("NFKD", json.dumps(corpo, ensure_ascii=False)).encode("ascii", "ignore").decode().lower()
-        if any(t in texto for t in ("daily", "diario", "por dia", "per day", '"period": "day"')):
+        if any(t in texto for t in ("daily limit", "daily quota", "diario", "por dia", "per day", "quota exceeded", '"period": "day"')):
             return "diario"
         atraso = RateLimiter._atraso_retry_after(headers)
         if atraso is not None and atraso <= MAX_ESPERA_429:
             return "transitorio"
-        if any(t in texto for t in ("por segundo", "per second", '"period": "second"')):
+        if any(t in texto for t in ("por segundo", "per second", '"period": "second"',
+                                    "rate limit exceeded", "limite de requisicoes atingido")):
             return "transitorio" if atraso is None else "indeterminado"
-        h = {k.lower(): str(v).strip() for k, v in headers.items()}
-        if h.get("x-ratelimit-remaining") == "0":
-            return "diario"
         return "indeterminado"
 
     def paginar(self, caminho: str, params: dict | None = None) -> Iterator[dict]:
@@ -521,6 +519,22 @@ class BlingProvider(BaseMarketplaceProvider):
             )
             for pid in ordem
         ]
+
+    def atualizar_produto_parcial(self, id: Id, dados: AlteracaoProduto) -> Produto:
+        corpo: dict[str, Any] = {}
+        if "nome" in dados:
+            corpo["nome"] = dados["nome"]
+        if "publicado" in dados:
+            corpo["situacao"] = "A" if dados["publicado"] else "I"
+        if "categorias" in dados:
+            ids = [_id_categoria(c) for c in dados["categorias"]]
+            if len(ids) != 1 or ids[0] is None:
+                raise ErroMarketplace(400, "PATCH Bling exige uma categoria; nenhuma consulta ou escrita foi feita")
+            corpo["categoria"] = {"id": ids[0]}
+        if not corpo:
+            raise ErroMarketplace(400, "nenhum campo para atualizar")
+        resposta = self.client.requisitar("PATCH", f"/produtos/{id}", json=corpo)
+        return _produto_canonico({"id": id, **corpo, **_dicionario(resposta)})
 
     def atualizar_produto(self, id: Id, dados: AlteracaoProduto) -> Produto:
         atual = _dicionario(self.client.requisitar("GET", f"/produtos/{id}"))

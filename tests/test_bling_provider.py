@@ -44,6 +44,81 @@ def test_contador_http_inclui_retry_e_429_sem_repetir():
     assert len(sessao.chamadas) == 2
 
 
+@pytest.mark.parametrize("corpo,headers", [
+    ({"error": "rate limit exceeded"}, {}),
+    ({"error": "rate limit exceeded"}, {"X-RateLimit-Remaining": "0"}),
+    ({"error": {"description": "Limite de requisições atingido."}}, {}),
+])
+def test_429_generico_repete_em_dois_segundos_sem_bloquear(tmp_path, corpo, headers):
+    from wago.marketplaces.rate_limit import RateLimiter
+
+    esperas = []
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", dormir=esperas.append)
+    sessao = Sessao([Resp(429, corpo, headers), Resp(204)])
+    cliente = BlingClient(Auth(), session=sessao, limiter=limiter)
+    cliente.requisitar("PATCH", "/produtos/7", json={"categoria": {"id": 10}})
+    assert esperas[0] == 2
+    assert len(sessao.chamadas) == 2
+    assert limiter.consumo()["bloqueada"] is False
+    assert limiter.consumo()["retries"] == 1
+
+
+@pytest.mark.parametrize("mensagem", ["daily limit", "quota exceeded", "limite diário"])
+def test_429_diario_explicito_nao_repete(tmp_path, mensagem):
+    from wago.marketplaces.rate_limit import RateLimiter
+
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", dormir=lambda _: None)
+    sessao = Sessao([Resp(429, {"error": mensagem})])
+    with pytest.raises(ErroRateLimit) as erro:
+        BlingClient(Auth(), session=sessao, limiter=limiter).requisitar("PATCH", "/produtos/7")
+    assert erro.value.tipo_limite == "diario"
+    assert limiter.consumo()["bloqueada"] is True
+    assert len(sessao.chamadas) == 1
+
+
+def test_429_generico_persistente_pausa_sem_bloquear(tmp_path):
+    from wago.marketplaces.rate_limit import RateLimiter
+
+    esperas = []
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", dormir=esperas.append)
+    sessao = Sessao([Resp(429, {"error": "rate limit exceeded"}) for _ in range(4)])
+    with pytest.raises(ErroRateLimit) as erro:
+        BlingClient(Auth(), session=sessao, limiter=limiter).requisitar("PATCH", "/produtos/7")
+    assert erro.value.tipo_limite == "transitorio"
+    assert len(sessao.chamadas) == 3
+    assert esperas.count(2) == 2
+    assert limiter.consumo()["bloqueada"] is False
+
+
+def test_patch_produto_envia_somente_categoria_sem_get():
+    cliente, sessao, _, _ = _client([Resp(200, {"data": {"id": 7}})])
+    produto = BlingProvider(cliente).atualizar_produto_parcial(7, {"categorias": [10]})
+    assert [(c["metodo"], c["json"]) for c in sessao.chamadas] == [("PATCH", {"categoria": {"id": 10}})]
+    assert produto["categorias"] == [10]
+
+
+def test_patch_situacao_nao_reenvia_campos_do_cadastro():
+    cliente, sessao, _, _ = _client([Resp(204)])
+    produto = BlingProvider(cliente).atualizar_produto_parcial(7, {"publicado": False})
+    assert [(c["metodo"], c["json"]) for c in sessao.chamadas] == [("PATCH", {"situacao": "I"})]
+    assert produto["publicado"] is False
+
+
+@pytest.mark.parametrize("categorias", [[], [10, 20]])
+def test_patch_rejeita_categorias_fora_do_contrato_sem_http(categorias):
+    cliente, sessao, _, _ = _client([])
+    with pytest.raises(ErroMarketplace, match="uma categoria"):
+        BlingProvider(cliente).atualizar_produto_parcial(7, {"categorias": categorias})
+    assert sessao.chamadas == []
+
+
+def test_patch_404_nao_tenta_get_nem_put():
+    cliente, sessao, _, _ = _client([Resp(404, {})])
+    with pytest.raises(NaoEncontrado):
+        BlingProvider(cliente).atualizar_produto_parcial(7, {"categorias": [10]})
+    assert [c["metodo"] for c in sessao.chamadas] == ["PATCH"]
+
+
 def test_contador_http_nao_conta_bloqueio_local():
     class Bloqueado(Limiter):
         def adquirir(self, **kwargs):
@@ -233,7 +308,7 @@ def test_429_transitorio_tem_teto_de_tres_tentativas():
     ({"retry-after": "2"}, {}, False, True),
     ({"X-RateLimit-Remaining": "0"}, {"error": {"description": "limite por segundo"}}, False, True),
     ({"Retry-After": "600", "X-RateLimit-Remaining": "0"}, {"error": {"description": "limite por segundo"}}, False, False),
-    ({"X-RateLimit-Remaining": "0"}, {}, True, False),
+    ({"X-RateLimit-Remaining": "0"}, {}, False, False),
     ({"Retry-After": "2"}, {"error": {"description": "limite diário atingido"}}, True, False),
     ({"Retry-After": "600"}, {}, False, False),
     ({"Retry-After": "NaN"}, {}, False, False),

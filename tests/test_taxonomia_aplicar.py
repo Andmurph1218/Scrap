@@ -449,8 +449,7 @@ class BlingFake:
         self.sondas += 1
         return self.categoria_tem_produtos_resp
 
-    def atualizar_produto(self, pid, dados):
-        self.gets += 1
+    def atualizar_produto_parcial(self, pid, dados):
         self.puts += 1
         p = self.produtos[pid]
         p["categorias"] = [{"id": c} if not isinstance(c, dict) else c for c in dados.get("categorias", [])]
@@ -546,6 +545,24 @@ def test_snapshot_parcial_bling_nao_varre_catalogo(snapshot_bling_local):
     assert snap["categorias"][0]["nome"] == "Sensores"
     assert snap["categorias"][0]["parent_id"] == 6
     assert snap["fonte_snapshot"] == str(snapshot_bling_local)
+
+
+def test_snapshot_da_aplicacao_ignora_ausentes_sem_get(snapshot_bling_local, tmp_path, monkeypatch):
+    from wago.marketplaces.bling_provider import BlingClient, BlingProvider
+    from wago.taxonomia.motor_universal import IDResolver
+    from test_bling_provider import Auth, Sessao, Resp, Limiter
+
+    sessao = Sessao([Resp(200, {"data": [{"id": 11}]})])
+    provider = BlingProvider(BlingClient(Auth(), session=sessao, limiter=Limiter()))
+    monkeypatch.setattr(aplicar, "TAXONOMIA_SNAPSHOTS", tmp_path / "snapshots")
+    snapshot, _ = aplicar._snapshot_antes(provider, "bling",
+        [{"acao": "mover_produto", "produto": pid, "para": [7]} for pid in (11, 99)],
+        IDResolver("bling", {"nos": []}, {}, {}), lambda _: None, snapshot_arquivo=snapshot_bling_local)
+    assert [p["id"] for p in snapshot["produtos"]] == [11]
+    assert snapshot["ausentes_cache"] == [99]
+    assert snapshot["requisicoes_api_estimadas"] == 1
+    assert [(c["metodo"], c["params"]) for c in sessao.chamadas] == [("GET", {"limite": 1, "pagina": 1})]
+    assert aplicar._antes_do_snapshot(snapshot)[11]["categorias"] == [7]
 
 
 def test_snapshot_falta_produto_interrompe_sem_consultar_api(snapshot_bling_local):
@@ -665,12 +682,12 @@ def test_renomear_bling_sem_relistar_categorias():
     assert prov.listas_cats == 1  # antes só; depois vem do retorno do PUT
 
 
-def test_mover_bling_segue_get_mais_put(monkeypatch):
+def test_mover_bling_sem_get_individual(monkeypatch):
     monkeypatch.setattr("wago.taxonomia.confirmacoes_bling.confirmar", lambda *a, **k: None)
     prov = BlingFake()
     antes = {11: {"categorias": [7], "publicado": True}}
     out = aplicar._executar_acao_universal(
         prov, {"acao": "mover_produto", "produto": 11, "para": [8]}, antes)
-    assert prov.gets == 1 and prov.puts == 1
+    assert prov.gets == 0 and prov.puts == 1
     assert prov.listas_prods == 0
     assert out["depois"]["categorias"] == [{"id": 8}] or out["depois"]["categorias"] == [8]

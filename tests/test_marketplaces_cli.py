@@ -181,7 +181,7 @@ def test_tax_aplicar_bling_dry_run_with_plano(monkeypatch, capsys, tmp_path):
     assert str(snapshot) in saida
 
 
-def test_dry_run_bling_plano_incompleto_bloqueia_sem_api(monkeypatch, capsys, tmp_path):
+def test_dry_run_bling_plano_incompleto_ignora_ausentes_sem_api(monkeypatch, capsys, tmp_path):
     import json
 
     from wago.taxonomia.aplicar import ORDEM
@@ -195,9 +195,11 @@ def test_dry_run_bling_plano_incompleto_bloqueia_sem_api(monkeypatch, capsys, tm
     (planos / "plano-bling-teste.json").write_text(json.dumps({"fases": fases, "snapshot_antes": str(snapshot)}), encoding="utf-8")
     monkeypatch.setattr("wago.taxonomia.modelo.TAXONOMIA", tmp_path)
     monkeypatch.setattr("wago.marketplaces.criar_provider", lambda *_: pytest.fail("dry-run não autentica"))
-    with pytest.raises(SystemExit, match="bloqueada.*51 consultas excepcionais"):
-        main(["taxonomia", "tax-aplicar", "--provider", "bling", "--dry-run"])
-    assert "[DRY-RUN] Simulação" in capsys.readouterr().out
+    main(["taxonomia", "tax-aplicar", "--provider", "bling", "--dry-run"])
+    saida = capsys.readouterr().out
+    assert "51 ausentes ignorados" in saida
+    assert "0 GETs individuais" in saida
+    assert "0 PATCH estimados" in saida
 
 
 def test_tax_aplicar_bling_valida_reparentar(monkeypatch, capsys):

@@ -107,6 +107,62 @@ def test_atribuicao_bling_rejeita_alvo_sem_mapping(ambiente, monkeypatch):
         _acao_tax_atribuir_bling({"ids": [1], "id_alvo": "inexistente"}, lambda: False)
 
 
+def test_aplicacao_ignora_ausente_snapshot_sem_http(ambiente, monkeypatch):
+    from wago.marketplaces.bling_provider import BlingClient, BlingProvider
+    from wago.taxonomia.aplicar import aplicar_acoes_universal
+    from wago.taxonomia.motor_universal import IDResolver, carregar_diario_agnostico
+    from test_bling_provider import Auth, Sessao, Resp, Limiter
+
+    sessao = Sessao([Resp(204)])
+    provider = BlingProvider(BlingClient(Auth(), session=sessao, limiter=Limiter()))
+    acoes = [{"seq": i, "acao": "mover_produto", "produto": i, "para": [10]} for i in (1, 2)]
+    destino = aplicar_acoes_universal(provider, acoes, plano_arquivo="p", snapshot_arquivo="s",
+                                      antes_produtos={2: {"categorias": [5]}},
+                                      resolver=IDResolver("bling", {"nos": []}, {}, {}),
+                                      destino=ambiente / "ausente.json", log=lambda _: None)
+    diario = carregar_diario_agnostico(destino)
+    assert diario["puladas"] == diario["ok"] == 1
+    assert diario["acoes"][0]["produto"] == 1
+    assert "snapshot" in diario["acoes"][0]["erro"].lower()
+    assert [(c["metodo"], c["url"].rsplit("/", 1)[-1]) for c in sessao.chamadas] == [("PATCH", "2")]
+
+
+def test_pausa_transitoria_nao_anuncia_cota_diaria(ambiente, monkeypatch):
+    from wago.marketplaces.bling_provider import BlingClient, BlingProvider
+    from wago.taxonomia.aplicar import aplicar_acoes_universal
+    from wago.taxonomia.motor_universal import IDResolver, carregar_diario_agnostico
+    from test_bling_provider import Auth, Sessao, Resp, Limiter
+
+    sessao = Sessao([Resp(429, {"error": "rate limit exceeded"}) for _ in range(4)])
+    provider = BlingProvider(BlingClient(Auth(), session=sessao, limiter=Limiter()))
+    logs = []
+    destino = aplicar_acoes_universal(provider, [{"seq": 1, "acao": "mover_produto", "produto": 1, "para": [10]}],
+                                      plano_arquivo="p", snapshot_arquivo="s", antes_produtos={1: {"categorias": [5]}},
+                                      resolver=IDResolver("bling", {"nos": []}, {}, {}),
+                                      destino=ambiente / "pausa.json", log=logs.append)
+    diario = carregar_diario_agnostico(destino)
+    assert diario["status"] == "pausada" and diario["proxima_seq"] == 1
+    assert diario["tipo_limite"] == "transitorio"
+    assert "diária atingida" not in " ".join(logs)
+    assert "transitório" in diario["motivo_pausa"]
+    assert len(sessao.chamadas) == 3
+
+
+def test_dashboard_preserva_motivo_de_pausa_transitoria(ambiente, monkeypatch):
+    from wago.dashboard.service import _acao_tax_aplicar_bling, Pausado
+
+    diario = ambiente / "pausa.json"
+    diario.write_text(json.dumps({"status": "pausada", "ok": 12,
+                                  "motivo_pausa": "429 transitório persistente; progresso salvo."}), encoding="utf-8")
+    monkeypatch.setattr("wago.config.load_env", lambda: None)
+    monkeypatch.setattr("wago.taxonomia.aplicar.tax_aplicar_provider", lambda *args, **kwargs: diario)
+    with pytest.raises(Pausado) as pausa:
+        _acao_tax_aplicar_bling({}, lambda: False)
+    assert "429 transitório" in str(pausa.value)
+    assert "Cota diária" not in str(pausa.value)
+    assert pausa.value.registros == 12
+
+
 def test_diario_parcial_nao_quebra_contador(ambiente):
     (ambiente / "aplicacoes").mkdir()
     (ambiente / "aplicacoes/aplicacao-bling-parcial.json").write_text('{"provider":')
@@ -151,18 +207,19 @@ def test_inventario_explicito_reconcilia_e_salva_snapshot(ambiente, monkeypatch)
     assert len(list((ambiente / "normalizados").glob("snapshot-bling-normalizado-*.json"))) == 1
 
 
-def test_movimento_usa_apenas_get_put_sem_reler_catalogo(ambiente):
+def test_movimento_usa_apenas_patch_sem_reler_catalogo(ambiente):
     from wago.marketplaces.bling_provider import BlingProvider, BlingClient
     from wago.marketplaces.rate_limit import RateLimiter
     from wago.taxonomia.aplicar import _executar_acao_universal
     from test_bling_provider import Auth, Sessao, Resp
 
-    sessao = Sessao([Resp(200, {"data": {"id": 1, "nome": "Sensor", "preco": 99, "categoria": {"id": 5}}}), Resp(204)])
+    sessao = Sessao([Resp(204)])
     provider = BlingProvider(BlingClient(Auth(), session=sessao, limiter=RateLimiter(dormir=lambda _: None)))
     resultado = _executar_acao_universal(provider, {"acao": "mover_produto", "produto": 1, "para": [10]}, {1: {"categorias": [5]}})
     assert resultado["depois"]["categorias"] == [10]
-    assert [(c["metodo"], c["url"].rsplit("/", 2)[-2:]) for c in sessao.chamadas] == [("GET", ["produtos", "1"]), ("PUT", ["produtos", "1"])]
-    assert sessao.chamadas[1]["json"]["preco"] == 99
+    assert [(c["metodo"], c["url"].rsplit("/", 2)[-2:]) for c in sessao.chamadas] == [("PATCH", ["produtos", "1"])]
+    assert sessao.chamadas[0]["json"] == {"categoria": {"id": 10}}
+    assert resultado["antes"]["categorias"] == [5]
 
 
 def _aplicar_teste(ambiente, monkeypatch, provider, nome, **kwargs):
@@ -171,26 +228,25 @@ def _aplicar_teste(ambiente, monkeypatch, provider, nome, **kwargs):
     monkeypatch.setattr(modelo, "carregar_aprovada", lambda: {"nos": []})
     acoes = [{"seq": i, "acao": "mover_produto", "produto": i, "para": [10]} for i in range(1, 5)]
     return aplicar_acoes_universal(provider, acoes, plano_arquivo="plano.json", snapshot_arquivo="snapshot.json",
-                                    destino=ambiente / nome, tamanho_lote=2, pausa_lote=30, log=lambda _: None, **kwargs)
+                                    destino=ambiente / nome, tamanho_lote=2, pausa_lote=30, log=lambda _: None,
+                                    antes_produtos={i: {"categorias": [5]} for i in range(1, 5)}, **kwargs)
 
 
-def test_snapshot_e_aplicacao_persistem_404_sem_repetir_produto(ambiente, monkeypatch):
+def test_snapshot_e_aplicacao_ignoram_ausentes_sem_get_individual(ambiente, monkeypatch):
     from wago.marketplaces.bling_provider import BlingClient, BlingProvider
     from wago.taxonomia import aplicar
     from test_bling_provider import Auth, Sessao, Resp, Limiter
 
     snapshot = ambiente / "bling_snapshot.json"
     snapshot.write_text(json.dumps({"store_id": "bling", "categorias": [],
-                                   "produtos": [{"id": 1, "nome": "Um", "categorias": [5]}]}), encoding="utf-8")
+                                   "produtos": [{"id": 1, "nome": "Um", "categorias": [5]},
+                                                {"id": 3, "nome": "Três", "categorias": [5]}]}), encoding="utf-8")
     fases = {fase: [] for fase in aplicar.ORDEM}
     fases["mover"] = [{"seq": i, "acao": "mover_produto", "produto": i, "para": [10]} for i in (1, 2, 3)]
     planos = ambiente / "planos"
     planos.mkdir()
     (planos / "plano-bling-teste.json").write_text(json.dumps({"fases": fases}), encoding="utf-8")
-    sessao = Sessao([Resp(200, {"data": [{"id": 1}]}), Resp(404, {}),
-                     Resp(200, {"data": {"id": 3, "nome": "Três"}}),
-                     Resp(200, {"data": {"id": 1, "nome": "Um"}}), Resp(204),
-                     Resp(200, {"data": {"id": 3, "nome": "Três"}}), Resp(204)])
+    sessao = Sessao([Resp(200, {"data": [{"id": 1}]}), Resp(204), Resp(204)])
     provider = BlingProvider(BlingClient(Auth(), session=sessao, limiter=Limiter()))
     monkeypatch.setattr("wago.marketplaces.criar_provider", lambda _: provider)
     monkeypatch.setattr(modelo, "carregar_aprovada", lambda: {"nos": []})
@@ -200,10 +256,11 @@ def test_snapshot_e_aplicacao_persistem_404_sem_repetir_produto(ambiente, monkey
     diario = json.loads(destino.read_text(encoding="utf-8"))
     antes = json.loads((ambiente / "snapshots" / diario["snapshot_antes"]).read_text(encoding="utf-8"))
     assert diario["ok"] == 2 and diario["puladas"] == 1
-    assert antes["produtos_nao_encontrados"][0]["produto_id"] == 2
-    assert diario["produtos_nao_encontrados"] == antes["produtos_nao_encontrados"]
-    assert [c["url"].rsplit("/", 1)[-1] for c in sessao.chamadas if c["metodo"] == "PUT"] == ["1", "3"]
-    assert any("Snapshot: GET /produtos/2" in linha and "https://" in linha for linha in logs)
+    assert antes["ausentes_cache"] == [2]
+    assert diario["produtos_nao_encontrados"] == []
+    assert [c["url"].rsplit("/", 1)[-1] for c in sessao.chamadas if c["metodo"] == "PATCH"] == ["1", "3"]
+    assert len(sessao.chamadas) == 3
+    assert any("0 GETs individuais" in linha for linha in logs)
 
 
 def test_produto_404_no_snapshot_nao_recebe_put_e_lote_continua(ambiente, monkeypatch):
@@ -217,7 +274,7 @@ def test_produto_404_no_snapshot_nao_recebe_put_e_lote_continua(ambiente, monkey
         return {"id": pid, "categorias": [10]}
 
     monkeypatch.setattr("wago.marketplaces.rate_limit.esperar_cancelavel", lambda *a: None)
-    provider = SimpleNamespace(nome="bling", atualizar_produto=atualizar)
+    provider = SimpleNamespace(nome="bling", atualizar_produto_parcial=atualizar)
     destino = _aplicar_teste(ambiente, monkeypatch, provider, "404.json", produtos_ignorados={2})
     diario = carregar_diario_agnostico(destino)
     assert chamadas == [1, 3, 4]
@@ -243,7 +300,7 @@ def test_micro_lotes_e_retomadas_sucessivas_nao_repetem_sucessos(ambiente, monke
         return {"id": pid, "categorias": [10]}
 
     monkeypatch.setattr(rate.time, "sleep", lambda s: pausas.append(s))
-    provider = SimpleNamespace(nome="bling", atualizar_produto=atualizar)
+    provider = SimpleNamespace(nome="bling", atualizar_produto_parcial=atualizar)
     a = _aplicar_teste(ambiente, monkeypatch, provider, "a.json")
     assert chamadas == [1, 2]
     assert carregar_diario_agnostico(a)["status"] == "pausada"
@@ -275,7 +332,7 @@ def test_cancelar_durante_pausa_salva_checkpoint_e_reiniciar_pula_sucessos(ambie
         return {"id": pid, "categorias": [10]}
 
     monkeypatch.setattr(rate.time, "sleep", dormir)
-    provider = SimpleNamespace(nome="bling", atualizar_produto=atualizar)
+    provider = SimpleNamespace(nome="bling", atualizar_produto_parcial=atualizar)
     a = _aplicar_teste(ambiente, monkeypatch, provider, "a.json", cancelado=lambda: cancelado[0])
     assert carregar_diario_agnostico(a)["status"] == "cancelada"
     assert chamadas == [1, 2]
@@ -293,7 +350,7 @@ def test_lote_espera_30s_somente_entre_lotes(ambiente, monkeypatch):
 
     pausas = []
     monkeypatch.setattr(rate.time, "sleep", lambda s: pausas.append(s))
-    provider = SimpleNamespace(nome="bling", atualizar_produto=lambda pid, dados: {"id": pid, "categorias": [10]})
+    provider = SimpleNamespace(nome="bling", atualizar_produto_parcial=lambda pid, dados: {"id": pid, "categorias": [10]})
     _aplicar_teste(ambiente, monkeypatch, provider, "a.json")
     assert sum(pausas) == pytest.approx(30)
 
@@ -326,9 +383,9 @@ def test_plano_alterado_nao_herda_checkpoint_por_seq(ambiente, monkeypatch):
         aplicados.append((pid, dados["categorias"]))
         return {"id": pid, **dados}
 
-    provider = SimpleNamespace(nome="bling", atualizar_produto=atualizar)
-    a = aplicar_acoes_universal(provider, [{"seq": 1, "acao": "mover_produto", "produto": 1, "para": [10]}], plano_arquivo="p.json", snapshot_arquivo="s.json", destino=ambiente / "a.json")
-    aplicar_acoes_universal(provider, [{"seq": 1, "acao": "mover_produto", "produto": 1, "para": [20]}], plano_arquivo="p.json", snapshot_arquivo="s.json", destino=ambiente / "b.json", retomar=a)
+    provider = SimpleNamespace(nome="bling", atualizar_produto_parcial=atualizar)
+    a = aplicar_acoes_universal(provider, [{"seq": 1, "acao": "mover_produto", "produto": 1, "para": [10]}], plano_arquivo="p.json", snapshot_arquivo="s.json", destino=ambiente / "a.json", antes_produtos={1: {"categorias": []}})
+    aplicar_acoes_universal(provider, [{"seq": 1, "acao": "mover_produto", "produto": 1, "para": [20]}], plano_arquivo="p.json", snapshot_arquivo="s.json", destino=ambiente / "b.json", retomar=a, antes_produtos={1: {"categorias": [10]}})
     assert aplicados == [(1, [10]), (1, [20])]
 
 
@@ -337,7 +394,7 @@ def test_aplicacao_do_plano_confirma_produto(ambiente):
     from wago.taxonomia.aplicar import _executar_acao_universal
     from wago.taxonomia.confirmacoes_bling import confirmados
 
-    provider = SimpleNamespace(nome="bling", atualizar_produto=lambda *args: None,
+    provider = SimpleNamespace(nome="bling", atualizar_produto_parcial=lambda *args: None,
                                listar_produtos=lambda: [{"id": 1, "categorias": [10]}])
     _executar_acao_universal(provider, {"acao": "mover_produto", "produto": 1, "para": [10]}, {})
     assert confirmados() == {1: [10]}
