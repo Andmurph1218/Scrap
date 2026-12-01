@@ -344,6 +344,43 @@ def test_cancelar_durante_pausa_salva_checkpoint_e_reiniciar_pula_sucessos(ambie
     assert carregar_diario_agnostico(b)["status"] == "concluida"
 
 
+@pytest.mark.parametrize("estado", ["concluida_com_falhas", "pausada", "cancelada"])
+def test_relatorio_rede_bling_usa_id_real_e_preserva_diario(ambiente, monkeypatch, estado):
+    from types import SimpleNamespace
+    from wago.marketplaces.base import ErroMarketplace, ErroRateLimit
+    from wago.marketplaces.rate_limit import CanceladoBling
+    from wago.taxonomia.motor_universal import carregar_diario_agnostico
+
+    monkeypatch.setattr("wago.marketplaces.rate_limit.esperar_cancelavel", lambda *a: None)
+
+    def atualizar(pid, dados):
+        if pid == 2:
+            raise ErroMarketplace(0, "falha de rede: ReadTimeout", {
+                "tipo": "falha_rede", "excecao": "ReadTimeout", "tentativas": 3})
+        if pid == 3:
+            raise ErroMarketplace(400, "inválido")
+        if pid == 4 and estado == "pausada":
+            raise ErroRateLimit(429, "temporário", tipo_limite="transitorio")
+        if pid == 4 and estado == "cancelada":
+            raise CanceladoBling()
+        return {"id": pid, "categorias": [10]}
+
+    provider = SimpleNamespace(nome="bling", atualizar_produto_parcial=atualizar)
+    destino = _aplicar_teste(ambiente, monkeypatch, provider, "rede.json")
+    diario = carregar_diario_agnostico(destino)
+    relatorio = destino.parent / diario["falhas_rede_arquivo"]
+    dados = json.loads(relatorio.read_text(encoding="utf-8"))
+    assert relatorio.name == "falhas-rede-bling.json"
+    assert dados["ids"] == [2]
+    assert dados["plano"] == "plano.json"
+    assert dados["falhas"][0]["produto"] == 2
+    assert dados["falhas"][0]["tentativas"] == 3
+    assert dados["status"] == estado
+    assert diario["ok"] == (2 if estado == "concluida_com_falhas" else 1)
+    assert diario["falhas"] == 2
+    assert next(a for a in diario["acoes"] if a["seq"] == 2)["produto"] == 2
+
+
 def test_lote_espera_30s_somente_entre_lotes(ambiente, monkeypatch):
     from types import SimpleNamespace
     import wago.marketplaces.rate_limit as rate

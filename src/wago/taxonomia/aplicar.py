@@ -1122,6 +1122,9 @@ def aplicar_acoes_universal(
                     time.sleep(espera)
                 except Exception as exc:  # noqa: BLE001
                     item.update(status="falha", erro=f"{type(exc).__name__}: {exc}"[:300])
+                    corpo = getattr(exc, "corpo", None)
+                    if bling and isinstance(corpo, dict) and corpo.get("tipo") == "falha_rede":
+                        item.update(produto=acao.get("produto"), falha_rede=corpo)
                     falhas += 1
                     if acao["acao"] == "verificar_vazia":
                         verificacoes_falhas.add(acao["categoria"])
@@ -1156,6 +1159,25 @@ def aplicar_acoes_universal(
         concluida_em=datetime.now().isoformat(timespec="seconds"), ok=ok, falhas=falhas,
         puladas=puladas, por_fase=dict(por_fase)
     )
+    if bling:
+        from wago.taxonomia.motor_universal import replace_robusto
+
+        diario.gravar()
+        falhas_rede = [{"produto": a["produto"], "seq": a["seq"], "erro": a["erro"],
+                        **a["falha_rede"]} for a in diario.acoes
+                       if a.get("falha_rede") and a.get("produto") is not None]
+        relatorio = diario.caminho.parent / diario.caminho.stem / "falhas-rede-bling.json"
+        relatorio.parent.mkdir(parents=True, exist_ok=True)
+        tmp = relatorio.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "provider": "bling", "plano": plano_arquivo, "diario": diario.caminho.name,
+            "status": diario.dados["status"], "gerado_em": datetime.now().isoformat(timespec="seconds"),
+            "aviso": "Resultado remoto incerto após falha de rede; conferir antes de reaplicar.",
+            "ids": sorted({a["produto"] for a in falhas_rede}), "falhas": falhas_rede,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        replace_robusto(tmp, relatorio)
+        diario.dados["falhas_rede_arquivo"] = relatorio.relative_to(diario.caminho.parent).as_posix()
+        log(f"Falhas de rede Bling: {len(falhas_rede)} produto(s); relatório: {relatorio}")
     diario.gravar()
     return diario.caminho
 

@@ -156,7 +156,7 @@ class BlingClient:
         *,
         session: Any = None,
         limiter: RateLimiter | None = None,
-        timeout: int = 30,
+        timeout: int = 60,
         url_base: str = URL_BASE,
     ) -> None:
         self.auth = auth
@@ -187,6 +187,9 @@ class BlingClient:
         renovou = False
         tentativa = 1
         erros_429 = 0
+        erros_rede = 0
+        repetivel = metodo.upper() in ("GET", "HEAD", "PUT", "DELETE") or (
+            metodo.upper() == "PATCH" and caminho.startswith("/produtos/"))
         while tentativa <= MAX_TENTATIVAS:
             headers = self._headers()
             self.limiter.adquirir(metodo=metodo, repeticao=tentativa > 1 or renovou)
@@ -202,6 +205,17 @@ class BlingClient:
                     json=json,
                     timeout=self.timeout,
                 )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                erros_rede += 1
+                if repetivel and erros_rede < 3 and tentativa < MAX_TENTATIVAS:
+                    print(f"Falha de rede {type(exc).__name__}, aguardando 2s "
+                          f"(tentativa {erros_rede}/3): {metodo} {caminho}")
+                    self.limiter.aguardar_429({"Retry-After": "2"}, erros_rede - 1)
+                    tentativa += 1
+                    continue
+                raise ErroMarketplace(0, f"falha de rede: {type(exc).__name__}", {
+                    "tipo": "falha_rede", "excecao": type(exc).__name__, "tentativas": erros_rede,
+                }) from exc
             except requests.RequestException as exc:
                 raise ErroMarketplace(0, f"falha de rede: {exc.__class__.__name__}") from exc
             status = resposta.status_code

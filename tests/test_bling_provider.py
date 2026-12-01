@@ -33,6 +33,93 @@ class Sessao:
         return self.respostas.pop(0)
 
 
+@pytest.mark.parametrize("erro", [requests.ReadTimeout, requests.ConnectionError])
+def test_rede_repete_patch_duas_vezes_com_timeout_60(tmp_path, erro):
+    from wago.marketplaces.rate_limit import RateLimiter
+
+    esperas, timeouts = [], []
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", dormir=esperas.append)
+
+    class Rede:
+        def request(self, *args, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            if len(timeouts) < 3:
+                raise erro()
+            return Resp(204)
+
+    cliente = BlingClient(Auth(), session=Rede(), limiter=limiter)
+    cliente.requisitar("PATCH", "/produtos/7", json={"categoria": {"id": 10}})
+    assert timeouts == [60, 60, 60]
+    assert esperas.count(2) == 2
+    assert cliente.chamadas_http == 3
+    assert limiter.consumo()["retries"] == 2
+    assert limiter.consumo()["bloqueada"] is False
+
+
+def test_rede_persistente_tem_limite_e_metadados():
+    class Rede:
+        def request(self, *args, **kwargs):
+            raise requests.ReadTimeout()
+
+    limiter = Limiter()
+    cliente = BlingClient(Auth(), session=Rede(), limiter=limiter)
+    with pytest.raises(ErroMarketplace) as erro:
+        cliente.requisitar("PATCH", "/produtos/7")
+    assert cliente.chamadas_http == 3
+    assert erro.value.status == 0
+    assert erro.value.corpo == {"tipo": "falha_rede", "excecao": "ReadTimeout", "tentativas": 3}
+    assert len(limiter.esperas) == 2
+
+
+def test_retry_rede_respeita_cancelamento(tmp_path):
+    from wago.marketplaces.rate_limit import CanceladoBling, RateLimiter
+
+    cancelado = [False]
+
+    class Rede:
+        def request(self, *args, **kwargs):
+            cancelado[0] = True
+            raise requests.ConnectionError()
+
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", cancelado=lambda: cancelado[0])
+    cliente = BlingClient(Auth(), session=Rede(), limiter=limiter)
+    with pytest.raises(CanceladoBling):
+        cliente.requisitar("GET", "/produtos")
+    assert cliente.chamadas_http == 1
+
+
+def test_retry_rede_nao_mascara_429_diario(tmp_path):
+    from wago.marketplaces.rate_limit import RateLimiter
+
+    class Rede:
+        chamadas = 0
+
+        def request(self, *args, **kwargs):
+            self.chamadas += 1
+            if self.chamadas == 1:
+                raise requests.ReadTimeout()
+            return Resp(429, {"error": "daily limit"})
+
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", dormir=lambda _: None)
+    cliente = BlingClient(Auth(), session=Rede(), limiter=limiter)
+    with pytest.raises(ErroRateLimit) as erro:
+        cliente.requisitar("PATCH", "/produtos/7")
+    assert erro.value.tipo_limite == "diario"
+    assert cliente.chamadas_http == 2
+    assert limiter.consumo()["bloqueada"] is True
+
+
+def test_rede_nao_repete_post_com_resultado_incerto():
+    class Rede:
+        def request(self, *args, **kwargs):
+            raise requests.ConnectionError()
+
+    cliente = BlingClient(Auth(), session=Rede(), limiter=Limiter())
+    with pytest.raises(ErroMarketplace):
+        cliente.requisitar("POST", "/categorias/produtos", json={"descricao": "Nova"})
+    assert cliente.chamadas_http == 1
+
+
 def test_contador_http_inclui_retry_e_429_sem_repetir():
     sessao = Sessao([Resp(500, {}), Resp(429, {})])
     cliente = BlingClient(Auth(), session=sessao, limiter=Limiter())
