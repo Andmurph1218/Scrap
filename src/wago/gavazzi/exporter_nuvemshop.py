@@ -40,6 +40,7 @@ def _nome_limpo(titulo: str, codigo: str, *, limite: int | None = None) -> str:
     Marca e código aparecem uma única vez, no final. Com `limite` (ML: 60
     chars), trunca a parte descritiva com reticências e preserva o sufixo.
     """
+    codigo = str(codigo or "").strip().upper()
     base = _base_descritiva(titulo, codigo)
     sufixo = f"{MARCA} {codigo}".strip() or MARCA
     if not base:
@@ -58,7 +59,7 @@ def _nome_limpo(titulo: str, codigo: str, *, limite: int | None = None) -> str:
 def _linha(produto: dict[str, Any], header: list[str]) -> dict[str, Any]:
     codigo = str(produto.get("codigo") or "").strip()
     titulo_raw = str(produto.get("titulo_pt") or produto.get("titulo") or codigo).strip()
-    nome = _nome_limpo(titulo_raw, codigo)
+    nome = _nome_limpo(titulo_raw, codigo, limite=254)
     base_slug = _base_descritiva(titulo_raw, codigo)
     descricao = str(produto.get("descricao_pt") or produto.get("descricao") or "")
     specs_pt = produto.get("specs_pt") or {}
@@ -72,7 +73,7 @@ def _linha(produto: dict[str, Any], header: list[str]) -> dict[str, Any]:
     custo = produto.get("preco")
     row = {
         "Identificador URL": _slug(f"{codigo}-{base_slug}"),
-        "Nome": nome[:254],
+        "Nome": nome,
         "SKU": codigo,
         "MPN (Cód. Exclusivo Modelo Fabricante)": codigo,
         "Marca": MARCA,
@@ -84,7 +85,19 @@ def _linha(produto: dict[str, Any], header: list[str]) -> dict[str, Any]:
         "Produto Físico": "SIM",
         "Tags": "Gavazzi, automação industrial",
     }
-    return _linha_nuvemshop(row, header)
+    tags: dict[str, str] = {}
+    for tag in f"{row['Tags']}, {produto.get('tags') or ''}, {MARCA}, {codigo}".split(","):
+        tag = tag.strip()
+        if tag:
+            tags.setdefault(tag.casefold(), tag)
+    row["Tags"] = ", ".join(tags.values())
+    out = _linha_nuvemshop(row, header)
+    if "Título para SEO" in header:
+        out["Título para SEO"] = _nome_limpo(titulo_raw, codigo, limite=70)
+    if "Descrição para SEO" in header:
+        out["Descrição para SEO"] = _nome_limpo(
+            re.sub(r"\s+", " ", descricao).strip() or titulo_raw, codigo, limite=160)
+    return out
 
 
 def _xlsx_legivel(df: pd.DataFrame, dest: Path) -> Path:

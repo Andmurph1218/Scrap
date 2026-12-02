@@ -50,6 +50,7 @@ def _master_anterior(saida: Path) -> dict[str, dict]:
 def rodar(planilha: str | Path, saida: str | Path | None = None, *,
           limit: int | None = None, sem_ia: bool = False,
           refresh_links: bool = False, dry_run: bool = False,
+          regerar_planilhas: bool = False,
           coluna_codigo: str | None = None,
           coluna_preco: str | None = None,
           cancelado: Any | None = None) -> dict[str, Any]:
@@ -60,18 +61,32 @@ def rodar(planilha: str | Path, saida: str | Path | None = None, *,
         itens = itens[:limit]
     print(f"Planilha: {len(itens)} produto(s)")
 
-    mapa = discover.carregar_mapa(force_refresh=refresh_links)
+    master = _master_anterior(saida)
+    if regerar_planilhas and not master:
+        raise SystemExit(f"Nenhum master Gavazzi válido encontrado em {saida}.")
     codigos_planilha = {item["codigo"] for item in itens}
     feitos = {
-        codigo: prod for codigo, prod in _master_anterior(saida).items()
+        codigo: prod for codigo, prod in master.items()
         if codigo in codigos_planilha
     }
 
-    sessao = scraper.nova_sessao()
+    if regerar_planilhas:
+        for item in itens:
+            if item["codigo"] in feitos:
+                feitos[item["codigo"]]["preco"] = item["preco"]
+        ausentes = sorted(codigos_planilha - feitos.keys())
+        if ausentes:
+            print(f"{len(ausentes)} código(s) ausente(s) no master; sem busca no site. "
+                  f"Exemplos: {', '.join(ausentes[:10])}")
+        mapa = {}
+        sessao = None
+    else:
+        mapa = discover.carregar_mapa(force_refresh=refresh_links)
+        sessao = scraper.nova_sessao()
     processados: list[dict] = list(feitos.values())
-    falhas = 0
+    falhas = len(codigos_planilha - feitos.keys()) if regerar_planilhas else 0
 
-    for i, item in enumerate(itens, 1):
+    for i, item in enumerate([] if regerar_planilhas else itens, 1):
         if cancelado and cancelado():
             from wago.dashboard.service import Cancelado
 
@@ -114,10 +129,12 @@ def rodar(planilha: str | Path, saida: str | Path | None = None, *,
                 "master": None, "nuvemshop": None, "ml": None}
 
     saida.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%d-%m_%H%M%S")
-    master_path = saida / f"gavazzi-master_{stamp}.json"
-    master_path.write_text(
-        json.dumps(processados, ensure_ascii=False, indent=1), encoding="utf-8")
+    master_path = None
+    if not regerar_planilhas:
+        stamp = datetime.now().strftime("%d-%m_%H%M%S")
+        master_path = saida / f"gavazzi-master_{stamp}.json"
+        master_path.write_text(
+            json.dumps(processados, ensure_ascii=False, indent=1), encoding="utf-8")
 
     if not processados:
         print("Nenhum produto processado — planilhas não geradas. "

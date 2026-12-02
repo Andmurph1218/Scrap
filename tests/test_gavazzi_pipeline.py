@@ -48,6 +48,60 @@ def _setup(monkeypatch, tmp_path):
                                          "descricao_pt": "D", "specs_pt": {}})
 
 
+def _bloquear_rede_e_traducao(monkeypatch):
+    def proibido(*args, **kwargs):
+        pytest.fail("Regeneração não pode descobrir, raspar nem traduzir")
+
+    for modulo, nome in ((pipeline.discover, "carregar_mapa"),
+                         (pipeline.discover, "resolver_url"),
+                         (pipeline.scraper, "nova_sessao"),
+                         (pipeline.scraper, "scrapear_produto"),
+                         (pipeline.translator, "traduzir")):
+        monkeypatch.setattr(modulo, nome, proibido)
+
+
+def test_regerar_planilhas_so_cache(monkeypatch, tmp_path, capsys):
+    _bloquear_rede_e_traducao(monkeypatch)
+    produto = {"codigo": "CA18CBF08BPA2IO", "titulo_pt": "Sensor capacitivo",
+               "descricao_pt": "Descrição traduzida", "imagens": ["https://x/img.png"],
+               "preco": 1.0}
+    master = tmp_path / "gavazzi-master_antigo.json"
+    original = json.dumps([produto, {"codigo": "FORA"}])
+    master.write_text(original, encoding="utf-8")
+    res = pipeline.rodar(_planilha(tmp_path), saida=tmp_path, regerar_planilhas=True)
+    assert res["processados"] == 1
+    assert res["falhas"] == 2
+    assert "RM1D060D10" in capsys.readouterr().out
+    assert master.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob("gavazzi-master_*.json")) == [master]
+    import pandas as pd
+
+    row = pd.read_csv(res["nuvemshop"]["csv"], sep=";", encoding="utf-8-sig").iloc[0]
+    assert float(str(row["Custo"]).replace(",", ".")) == 100.0
+    assert row["Descrição"] == produto["descricao_pt"]
+    assert json.loads(res["nuvemshop"]["imagens"].read_text(encoding="utf-8"))[produto["codigo"]] == produto["imagens"]
+    assert res["ml"]["xlsx"].exists()
+
+
+def test_regerar_sem_master_falha_sem_rede(monkeypatch, tmp_path):
+    _bloquear_rede_e_traducao(monkeypatch)
+    with pytest.raises(SystemExit, match="master"):
+        pipeline.rodar(_planilha(tmp_path), saida=tmp_path, regerar_planilhas=True)
+    assert not list(tmp_path.glob("gavazzi-*.csv"))
+
+
+def test_regerar_dry_run_e_limit(monkeypatch, tmp_path):
+    _bloquear_rede_e_traducao(monkeypatch)
+    master = tmp_path / "gavazzi-master_antigo.json"
+    master.write_text(json.dumps([{"codigo": "CA18CBF08BPA2IO"}]), encoding="utf-8")
+    res = pipeline.rodar(_planilha(tmp_path), saida=tmp_path, regerar_planilhas=True,
+                         limit=1, dry_run=True)
+    assert res["processados"] == 1
+    assert res["falhas"] == 0
+    assert res["nuvemshop"] is None
+    assert not list(tmp_path.glob("*.xlsx"))
+
+
 def test_pipeline_completo(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
     res = pipeline.rodar(_planilha(tmp_path), saida=tmp_path)

@@ -334,6 +334,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gav.add_argument("--limit", type=int, default=None)
     p_gav.add_argument("--sem-ia", action="store_true",
                        help="Traduz só via Google Translate (sem Gemini)")
+    p_gav.add_argument("--regerar-planilhas", "--from-cache", action="store_true",
+                       help="Exporta o master em cache sem acessar o site nem traduzir")
     p_gav.add_argument("--refresh-links", action="store_true",
                        help="Redownload do sitemap Gavazzi")
     p_gav.add_argument("--dry-run", action="store_true",
@@ -681,6 +683,7 @@ def main(argv: list[str] | None = None) -> None:
             saida=args.saida,
             limit=args.limit,
             sem_ia=args.sem_ia,
+            regerar_planilhas=args.regerar_planilhas,
             refresh_links=args.refresh_links,
             dry_run=args.dry_run,
             coluna_codigo=args.coluna_codigo,

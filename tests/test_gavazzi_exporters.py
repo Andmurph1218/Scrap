@@ -62,6 +62,25 @@ def test_nuvemshop_linha_preenchida(tmp_path):
     assert row["MPN (Cód. Exclusivo Modelo Fabricante)"] == "CA18CBF08BPA2IO"
 
 
+@pytest.mark.parametrize("tags_originais", [None, "", "Sensor, Fotoelétrico",
+    "Sensor, sensor, carlo gavazzi, CA18CBF08BPA2IO, ca18cbf08bpa2io, , Gavazzi"])
+def test_nuvemshop_tags_preservam_palavras_chave_sem_duplicatas(tmp_path, tags_originais):
+    produto = {**PRODUTOS[0], "tags": tags_originais}
+    out = exporter_nuvemshop.exportar([produto], saida=tmp_path)
+    row = pd.read_csv(out["csv"], sep=";", dtype=str, encoding="utf-8-sig").iloc[0]
+    tags = [tag.strip() for tag in row["Tags"].split(",")]
+    normalizadas = [tag.casefold() for tag in tags]
+    assert "carlo gavazzi" in normalizadas
+    assert produto["codigo"].casefold() in normalizadas
+    assert "gavazzi" in normalizadas
+    assert "automação industrial" in normalizadas
+    assert len(normalizadas) == len(set(normalizadas))
+    assert all(tags)
+    for tag in (tags_originais or "").split(","):
+        if tag.strip():
+            assert tag.strip().casefold() in normalizadas
+
+
 def test_nuvemshop_xlsx_legivel(tmp_path):
     out = exporter_nuvemshop.exportar(PRODUTOS[:1], saida=tmp_path)
     assert out["xlsx"].exists() and out["xlsx"].suffix == ".xlsx"
@@ -127,6 +146,55 @@ def test_ml_preco_com_markup(tmp_path):
     exporter_ml.exportar(PRODUTOS[:1], saida=tmp_path)
     valores = exporter_ml._valores(PRODUTOS[0])
     assert valores["preco"] == pytest.approx(round(123.45 * 1.55, 2))
+
+
+@pytest.mark.parametrize("titulo", ["Sensor Capacitivo", "Sensor " * 100])
+def test_nuvemshop_seo_preserva_codigo(tmp_path, titulo):
+    produto = {**PRODUTOS[0], "titulo_pt": titulo, "descricao_pt": "Descrição " * 100}
+    out = exporter_nuvemshop.exportar([produto], saida=tmp_path)
+    row = pd.read_csv(out["csv"], sep=";", dtype=str, encoding="utf-8-sig").iloc[0]
+    for campo, limite in (("Nome", 254), ("Título para SEO", 70), ("Descrição para SEO", 160)):
+        assert isinstance(row[campo], str)
+        assert row[campo].endswith(f"Carlo Gavazzi {produto['codigo']}")
+        assert len(row[campo]) <= limite
+
+
+def test_nuvemshop_seo_com_modelo_na_descricao(tmp_path):
+    produto = {**PRODUTOS[0], "descricao_pt": "Modelo: sensor capacitivo. " * 30}
+    out = exporter_nuvemshop.exportar([produto], saida=tmp_path)
+    row = pd.read_csv(out["csv"], sep=";", dtype=str, encoding="utf-8-sig").iloc[0]
+    assert row["Descrição para SEO"].endswith("Carlo Gavazzi CA18CBF08BPA2IO")
+    assert len(row["Descrição para SEO"]) <= 160
+
+
+def test_nome_normaliza_espacos_e_codigo():
+    nome = exporter_nuvemshop._nome_limpo("Sensor\n Carlo   Gavazzi ca18cbf08bpa2io", " ca18cbf08bpa2io ")
+    assert nome == "Sensor Carlo Gavazzi CA18CBF08BPA2IO"
+
+
+def test_ml_xlsx_titulo_e_modelo(tmp_path):
+    out = exporter_ml.exportar([{**PRODUTOS[0], "titulo_pt": "Sensor " * 100}], saida=tmp_path)
+    wb = load_workbook(out["xlsx"])
+    encontrados = 0
+    try:
+        for ws in wb:
+            if ws.title in exporter_ml._ABAS_IGNORAR:
+                continue
+            header = exporter_ml._find_header_row(ws)
+            colmap = exporter_ml._map_headers(tuple(c.value for c in ws[header]))
+            if "sku" not in colmap:
+                continue
+            for row in ws.iter_rows(min_row=header + 1, values_only=True):
+                if row[colmap["sku"]] != PRODUTOS[0]["codigo"]:
+                    continue
+                encontrados += 1
+                assert row[colmap["titulo"]].endswith("Carlo Gavazzi CA18CBF08BPA2IO")
+                assert len(row[colmap["titulo"]]) <= 60
+                if "modelo" in colmap:
+                    assert row[colmap["modelo"]] == PRODUTOS[0]["codigo"]
+        assert encontrados == 1
+    finally:
+        wb.close()
 
 
 def test_nome_padrao_seo_curto():
