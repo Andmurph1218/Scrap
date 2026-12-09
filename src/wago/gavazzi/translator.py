@@ -70,7 +70,7 @@ def _via_google(produto: dict) -> dict:
     specs = produto.get("especificacoes") or {}
     specs_pt = {k: _google_traduzir(k) for k in specs}
     return {
-        "titulo_pt": _google_traduzir(produto.get("titulo", "")),
+        "titulo_pt": produto.get("titulo_pt") or _google_traduzir(produto.get("titulo", "")),
         "descricao_pt": _google_traduzir(produto.get("descricao", "")),
         "specs_pt": specs_pt,
         "tradutor": "google",
@@ -101,7 +101,9 @@ def traduzir(produto: dict, provider: Any | None = None,
     chave = _chave(produto)
 
     if chave in cache:
-        return {**produto, **cache[chave]}
+        traducao = cache[chave]
+        return {**produto, **traducao,
+                "titulo_pt": produto.get("titulo_pt") or traducao.get("titulo_pt", "")}
 
     if provider is None and not sem_ia:
         provider = obter_provedor()
@@ -114,6 +116,7 @@ def traduzir(produto: dict, provider: Any | None = None,
     else:
         traducao = _via_google(produto)
 
+    traducao["titulo_pt"] = produto.get("titulo_pt") or traducao["titulo_pt"]
     if usar_cache:
         cache[chave] = traducao
         _salvar_cache(cache)

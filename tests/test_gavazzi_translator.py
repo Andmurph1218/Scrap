@@ -76,6 +76,17 @@ def test_cache_evita_retraducao(tmp_path, monkeypatch):
     assert len(prov.prompts) == 1  # segunda vez veio do cache
 
 
+def test_titulo_tecnico_pt_preservado_inclusive_no_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(translator, "CACHE_TRADUCOES", tmp_path / "cache.json")
+    codigo = "EM21072DAV53HOSPFBD"
+    titulo = f"Gerenciamento de Energia Analisador de Energia Tipo EM210 Carlo Gavazzi {codigo}"
+    produto = {**PRODUTO, "codigo": codigo, "titulo": titulo, "titulo_pt": titulo}
+    prov = FakeProvider(resposta={"titulo_pt": codigo, "descricao_pt": "D", "specs_pt": {}})
+    assert translator.traduzir(produto, provider=prov)["titulo_pt"] == titulo
+    assert translator.traduzir(produto, provider=prov)["titulo_pt"] == titulo
+    assert len(prov.prompts) == 1
+
+
 def test_codigo_preservado_na_traducao():
     prov = FakeProvider(resposta={
         "titulo_pt": "Sensor", "descricao_pt": "d", "specs_pt": {}})

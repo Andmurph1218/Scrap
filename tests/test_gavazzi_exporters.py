@@ -167,6 +167,27 @@ def test_nuvemshop_seo_com_modelo_na_descricao(tmp_path):
     assert len(row["Descrição para SEO"]) <= 160
 
 
+def test_em210_titulo_enriquecido_no_csv_e_ml(tmp_path):
+    from wago.gavazzi.scraper import extrair_produto
+
+    codigo = "EM21072DAV53HOSPFBD"
+    titulo = f"Gerenciamento de Energia Analisador de Energia Tipo EM210 Carlo Gavazzi {codigo}"
+    produto = extrair_produto(f'<meta property="og:title" content="{codigo}"><meta property="og:description" content="{codigo}">', codigo_esperado=codigo)
+    produto["especificacoes"] = {"Voltage inputs": "230 V"}
+    produto["specs_pt"] = {"Voltage inputs": "Entradas de tensão"}
+    out = exporter_nuvemshop.exportar([produto], saida=tmp_path)
+    row = pd.read_csv(out["csv"], sep=";", dtype=str, encoding="utf-8-sig").iloc[0]
+    assert row["Nome"] == titulo
+    assert row["Descrição para SEO"] == titulo
+    assert row["Título para SEO"].startswith("Gerenciamento de Energia")
+    assert row["Título para SEO"].endswith(f"Carlo Gavazzi {codigo}")
+    valores = exporter_ml._valores(produto)
+    assert valores["titulo"].startswith("Gerenciamento de Energia")
+    assert valores["titulo"].endswith(f"Carlo Gavazzi {codigo}")
+    assert len(valores["titulo"]) <= 60
+    assert valores["modelo"] == codigo
+
+
 def test_nome_normaliza_espacos_e_codigo():
     nome = exporter_nuvemshop._nome_limpo("Sensor\n Carlo   Gavazzi ca18cbf08bpa2io", " ca18cbf08bpa2io ")
     assert nome == "Sensor Carlo Gavazzi CA18CBF08BPA2IO"

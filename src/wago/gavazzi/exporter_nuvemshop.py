@@ -62,6 +62,7 @@ def _linha(produto: dict[str, Any], header: list[str]) -> dict[str, Any]:
     nome = _nome_limpo(titulo_raw, codigo, limite=254)
     base_slug = _base_descritiva(titulo_raw, codigo)
     descricao = str(produto.get("descricao_pt") or produto.get("descricao") or "")
+    descricao_util = bool(_base_descritiva(descricao, codigo))
     specs_pt = produto.get("specs_pt") or {}
     valores_en = produto.get("especificacoes") or {}
     if specs_pt:
@@ -95,8 +96,9 @@ def _linha(produto: dict[str, Any], header: list[str]) -> dict[str, Any]:
     if "Título para SEO" in header:
         out["Título para SEO"] = _nome_limpo(titulo_raw, codigo, limite=70)
     if "Descrição para SEO" in header:
+        base_seo = descricao if descricao_util else titulo_raw
         out["Descrição para SEO"] = _nome_limpo(
-            re.sub(r"\s+", " ", descricao).strip() or titulo_raw, codigo, limite=160)
+            re.sub(r"\s+", " ", base_seo).strip() or titulo_raw, codigo, limite=160)
     return out
 
 
