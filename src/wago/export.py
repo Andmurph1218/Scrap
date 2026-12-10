@@ -220,35 +220,11 @@ def exportar_planilhas(
     _write_csv(df_master[latest_cols], LATEST_NUVEMSHOP_CSV)
     paths["latest"] = LATEST_NUVEMSHOP_CSV
 
-    df_bling = pd.DataFrame(
-        {
-            "Código": df_master["SKU"],
-            "Descrição": df_master["Nome"],
-            "Unidade": "UN",
-            "NCM": df_master["NCM"],
-            "Origem": "0",
-            "Preço": df_master["Preço"],
-            "Valor IPI fixo": df_master["IPI"],
-            "Situação": "Ativo",
-            "Estoque": df_master["Estoque"],
-            "Preço de custo": df_master["Custo"],
-            "Preço de compra": df_master["Custo"],
-            "Peso líquido (Kg)": df_master["Peso (kg)"],
-            "Peso bruto (Kg)": df_master["Peso (kg)"],
-            "Largura do Produto": df_master["Largura (cm)"],
-            "Altura do Produto": df_master["Altura (cm)"],
-            "Profundidade do produto": df_master["Comprimento (cm)"],
-            "Descrição Complementar": df_master["Descrição"],
-            "Marca": "Wago",
-            "URL Imagens Externas": df_master["Fotos"],
-            "Condição do produto": "NOVO",
-            "Frete Grátis": "Não",
-            "Categoria do produto": df_master["Categorias"],
-        }
-    )
-    bling_path = OUT / f"{nome_base} bling.csv"
-    _write_csv(df_bling, bling_path)
-    paths["bling"] = bling_path
+    from wago import exporter_bling
+
+    itens_bling = [exporter_bling.de_wago(row) for row in produtos]
+    paths["bling"] = exporter_bling.exportar(
+        itens_bling, saida=OUT, marca="Wago", prefixo="wago")["csv"]
 
     titulo_ml = (
         "Título: informe o produto, marca, modelo e destaque as"

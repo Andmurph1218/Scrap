@@ -12,6 +12,8 @@ CANDIDATAS_CODIGO = ("codigo", "código", "sku", "part number", "partnumber", "r
 CANDIDATAS_PRECO = ("preco", "preço", "price", "valor", "valor unit", "preco unitario",
                     "preço unitário", "unit price")
 CANDIDATAS_DESCRICAO = ("descricao", "descrição", "description", "desc")
+CANDIDATAS_NCM = ("ncm",)
+CANDIDATAS_IPI = ("ipi",)
 
 
 def _norm(texto: str) -> str:
@@ -78,6 +80,8 @@ def ler_planilha(caminho: str | Path, coluna_codigo: str | None = None,
         )
     col_preco = _achar_coluna(df.columns, CANDIDATAS_PRECO, coluna_preco, "de preço")
     col_desc = _achar_coluna(df.columns, CANDIDATAS_DESCRICAO, None, "")
+    col_ncm = _achar_coluna(df.columns, CANDIDATAS_NCM, None, "")
+    col_ipi = _achar_coluna(df.columns, CANDIDATAS_IPI, None, "")
 
     itens: list[dict] = []
     for _, row in df.iterrows():
@@ -90,5 +94,11 @@ def ler_planilha(caminho: str | Path, coluna_codigo: str | None = None,
         item = {"codigo": codigo, "preco": preco}
         if col_desc and str(row[col_desc]).strip():
             item["descricao_planilha"] = str(row[col_desc]).strip()
+        if col_ncm and str(row[col_ncm]).strip():
+            item["ncm"] = str(row[col_ncm]).strip()
+        if col_ipi:
+            ipi = _parse_preco(row[col_ipi])
+            if ipi is not None:
+                item["ipi"] = ipi
         itens.append(item)
     return itens

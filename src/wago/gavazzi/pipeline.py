@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from wago import exporter_bling
 from wago.config import OUT, STATE
 from wago.gavazzi import discover, exporter_ml, exporter_nuvemshop, reader, scraper, translator
 
@@ -74,6 +75,9 @@ def rodar(planilha: str | Path, saida: str | Path | None = None, *,
         for item in itens:
             if item["codigo"] in feitos:
                 feitos[item["codigo"]]["preco"] = item["preco"]
+                for campo in ("ncm", "ipi"):
+                    if item.get(campo) is not None:
+                        feitos[item["codigo"]][campo] = item[campo]
         ausentes = sorted(codigos_planilha - feitos.keys())
         if ausentes:
             print(f"{len(ausentes)} código(s) ausente(s) no master; sem busca no site. "
@@ -97,6 +101,9 @@ def rodar(planilha: str | Path, saida: str | Path | None = None, *,
             # retomada: preserva o preço mais recente da planilha
             if feitos[codigo].get("preco") != item["preco"]:
                 feitos[codigo]["preco"] = item["preco"]
+            for campo in ("ncm", "ipi"):
+                if item.get(campo) is not None:
+                    feitos[codigo][campo] = item[campo]
             continue
         url = discover.resolver_url(codigo, mapa)
         if not url:
@@ -107,6 +114,9 @@ def rodar(planilha: str | Path, saida: str | Path | None = None, *,
         try:
             produto = scraper.scrapear_produto(url, codigo=codigo, session=sessao)
             produto["preco"] = item["preco"]
+            for campo in ("ncm", "ipi"):
+                if item.get(campo) is not None:
+                    produto[campo] = item[campo]
             print(f"  [{i}/{len(itens)}] {codigo}: traduzindo…")
             traduzido = translator.traduzir(produto, sem_ia=sem_ia)
             # título vazio ou igual ao código → monta a partir da 1ª frase da descrição
@@ -126,7 +136,7 @@ def rodar(planilha: str | Path, saida: str | Path | None = None, *,
     if dry_run:
         print(f"Dry-run: {len(processados)} processado(s), {falhas} falha(s)")
         return {"processados": len(processados), "falhas": falhas,
-                "master": None, "nuvemshop": None, "ml": None}
+                "master": None, "nuvemshop": None, "ml": None, "bling": None}
 
     saida.mkdir(parents=True, exist_ok=True)
     master_path = None
@@ -140,13 +150,19 @@ def rodar(planilha: str | Path, saida: str | Path | None = None, *,
         print("Nenhum produto processado — planilhas não geradas. "
               "Verifique data/state/gavazzi_falhas.json")
         return {"processados": 0, "falhas": falhas,
-                "master": master_path, "nuvemshop": None, "ml": None}
+                "master": master_path, "nuvemshop": None, "ml": None,
+                "bling": None}
 
     ns = exporter_nuvemshop.exportar(processados, saida=saida)
     ml = exporter_ml.exportar(processados, saida=saida)
+    bling = exporter_bling.exportar(
+        [exporter_bling.de_gavazzi(p) for p in processados],
+        saida=saida, marca="Carlo Gavazzi", prefixo="gavazzi")
     print(f"Nuvemshop: {ns['csv']}")
     print(f"Imagens:   {ns['imagens']}")
     print(f"ML:        {ml['xlsx']}")
+    print(f"Bling:     {bling['csv']}")
 
     return {"processados": len(processados), "falhas": falhas,
-            "master": master_path, "nuvemshop": ns, "ml": ml}
+            "master": master_path, "nuvemshop": ns, "ml": ml,
+            "bling": bling}
