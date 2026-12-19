@@ -1027,6 +1027,7 @@
     .plat-dot.bling { background: var(--bling); }
     .plataforma-toggle button:not(.ativa) .plat-dot { opacity: 0.45; }
     body.motor-ativo .cards-topo, body.motor-ativo #resetar { display: none; }
+    body[data-plataforma="bling"] #modo-trabalho { display: none; }
     .plat-tag {
       display: inline-flex; align-items: center; gap: 5px; color: var(--plat);
       background: var(--plat-fraco); border-radius: 999px; padding: 1px 8px 1px 7px;
@@ -1328,6 +1329,7 @@
           <div class="meta" id="m-log-status">Sem execução.</div>
           <label class="log-autoscroll"><input type="checkbox" id="m-log-scroll" checked> Rolar</label>
         </div>
+        <div class="meta" id="m-resumo-execucao" role="status" hidden></div>
         <div class="log mini" id="m-log"><div class="log-vazio">Sem eventos ainda.</div></div>
       </article>
     </section>
@@ -1365,6 +1367,25 @@
             <option value="erro" style="display:none">Erros Bling</option>
             <option value="ignorado_variacao_invalida" style="display:none">Variação inválida</option>
             <option value="revisao" style="display:none">Revisão (regras)</option>
+          </select>
+        </div>
+        <div class="campo">
+          <label for="f-classificacao">Causa (Bling)</label>
+          <select id="f-classificacao">
+            <option value="">Todas</option>
+            <option value="dados_produto_validacao">Dados do produto / validação</option>
+            <option value="rede_rate_limit_indisponibilidade">Rede / rate limit / indisponibilidade</option>
+            <option value="autenticacao_permissao">Autenticação / permissão</option>
+            <option value="nao_classificado">Não classificado</option>
+          </select>
+        </div>
+        <div class="campo">
+          <label for="f-etapa-pendencia">Etapa (Bling)</label>
+          <select id="f-etapa-pendencia">
+            <option value="">Todas</option>
+            <option value="ultima_execucao">Falha da última execução</option>
+            <option value="historico">Bloqueio histórico pendente</option>
+            <option value="revisao">Revisão</option>
           </select>
         </div>
         <div class="campo">
@@ -2310,7 +2331,7 @@
     const $ = (s) => document.querySelector(s);
     const PLATAFORMAS = {
       taxonomia: { nome: "Nuvemshop", sub: "· fluxo completo pela fila (inventário → aplicar)" },
-      bling: { nome: "Bling", sub: "· inventário por script · classificação e plano pela fila · atribuição grava direto no Bling" },
+      bling: { nome: "Bling", sub: "· inventário → classificação → revisão → aplicação gradual pela fila" },
     };
     const plataformaAtual = () => $("#f-provider").value;
     const ehBling = () => plataformaAtual() === "bling";
@@ -2368,7 +2389,7 @@
         const carregando = b.id === M.opBotao;
         const soNuvem = bling && b.hasAttribute("data-so-nuvem");
         b.classList.toggle("carregando", carregando);
-        b.disabled = carregando || Boolean(M.execucao) || soNuvem || (bling && b.id === "m-aplicar" && !M.planoRevisado);
+        b.disabled = carregando || Boolean(M.execucao) || soNuvem || (bling && b.id === "m-aplicar" && (!M.planoRevisado || M.aplicacaoFinalizada || M.plano?.aplicacao?.pode_aplicar === false));
         if (!b.dataset.dica) b.dataset.dica = b.title;
         b.title = soNuvem ? "Disponível só na Nuvemshop. No Bling esta etapa roda por script." : b.dataset.dica;
       });
@@ -2471,12 +2492,18 @@
         ["pendente", Number(st.pendentes || 0), "Pendentes de revisão"],
         ["humano", Number(st.decididos || 0), "Decididos por humano"],
         ["fora", Number(st.fora_do_ramo || 0), "Fora do ramo"],
-        ["erro", erros, "Erro / bloqueado"],
+        ["erro", erros, "Pendências por causa"],
       ].filter(([cls, n]) => n > 0 || cls === "auto" || cls === "pendente");
       const soma = partes.reduce((acc, parte) => acc + parte[1], 0);
       const base = Math.max(Number(st.total) || 0, soma, 1);
       const anim = (M.processando === "classificar" || M.processando === "plano") ? " processando" : "";
-      return `<div class="barra-pilha${anim}" role="img" aria-label="Distribuição de ${numeroBr(st.total)} produtos">
+      const causas = {variacao_invalida: "Variação inválida", dados_produto_validacao: "Dados do produto / validação",
+        rede_rate_limit_indisponibilidade: "Rede / rate limit / indisponibilidade",
+        autenticacao_permissao: "Autenticação / permissão", nao_classificado: "Não classificado"};
+      const grupos = st.pendencias_por_causa || [];
+      const detalhes = grupos.length ? `<div class="meta"><strong>Pendências por causa</strong>${grupos.map((g) =>
+        `<div>${g.etapa_pendencia === "ultima_execucao" ? "Falha da última execução" : "Bloqueio histórico pendente"} · ${escapar(causas[g.causa] || "Não classificado")}: <strong>${numeroBr(g.total)}</strong></div>`).join("")}</div>` : "";
+      return `${detalhes}<div class="barra-pilha${anim}" role="img" aria-label="Distribuição de ${numeroBr(st.total)} produtos">
           ${partes.map(([cls, n]) => `<span class="${cls}" style="width:${(100 * n / base).toFixed(2)}%"></span>`).join("")}
         </div>
         <div class="barra-legenda">${partes.map(([cls, n, rot]) => `<span><i class="${cls}"></i>${rot} (${numeroBr(n)})</span>`).join("")}</div>
@@ -2496,15 +2523,17 @@
 
     function filtrosAtuais() {
       return { status: $("#f-status").value, origem: $("#f-origem").value, busca: $("#f-busca").value.trim(),
+               classificacao: $("#f-provider").value === "bling" ? $("#f-classificacao").value : "",
+               etapa_pendencia: $("#f-provider").value === "bling" ? $("#f-etapa-pendencia").value : "",
                conf_min: $("#f-cmin").value, conf_max: $("#f-cmax").value, source: $("#f-provider").value, ordem: M.ordem };
     }
 
     function badgeHtml(it) {
       const b = [];
       // Para Bling: mostrar aviso de variação ou erro
-      if (it.status === "ignorado_variacao_invalida") {
+      if (!it.classificacao && it.status === "ignorado_variacao_invalida") {
         b.push(`<span class="badge ambar" title="Produto com Variação sem variações. Adicione as variações no painel do Bling antes de classificar.">⚠ Revisão Manual: Variação</span>`);
-      } else if (it.status === "erro") {
+      } else if (!it.classificacao && it.status === "erro") {
         b.push(`<span class="badge vermelho" title="Este produto falhou na aplicação. Verifique se há restrições (NF-e, marketplace) no painel do Bling.">ℹ Erro Bling</span>`);
       } else if (it.status === "revisao") {
         b.push(`<span class="badge ambar" title="Classificado pelas regras com confiança abaixo do limiar. Confirme ou ajuste a categoria.">Revisão</span>`);
@@ -2514,6 +2543,14 @@
       else if (it.arquivar) b.push(`<span class="badge cinza">ARQUIVAR (Fase 4)</span>`);
       if (it.decisao) b.push(`<span class="badge verde">decidido → ${escapar(it.decisao.nome)}</span>`);
       if (it.nova_categoria) b.push(`<span class="badge azul" title="Proposta da IA">IA propõe: ${escapar(it.nova_categoria)}</span>`);
+      if (it.classificacao) {
+        const rotulos = {dados_produto_validacao: "Dados do produto / validação",
+          rede_rate_limit_indisponibilidade: "Rede / rate limit / indisponibilidade",
+          autenticacao_permissao: "Autenticação / permissão", nao_classificado: "Não classificado"};
+        b.push(`<span class="badge vermelho">${escapar(rotulos[it.classificacao] || "Não classificado")}</span>`);
+        b.push(`<span class="badge ${it.etapa_pendencia === "ultima_execucao" ? "vermelho" : "ambar"}">${it.etapa_pendencia === "ultima_execucao" ? "Falha da última execução" : "Bloqueio histórico pendente"}</span>`);
+        if (it.status === "ignorado_variacao_invalida") b.push(`<span class="badge ambar">Variação inválida</span>`);
+      }
       return b.join("");
     }
 
@@ -2539,7 +2576,8 @@
         const aprovar = it.categoria_id_alvo
           ? `<button type="button" class="btn-mini corrigir" data-aprovar="${escapar(it.id)}" data-alvo="${escapar(it.categoria_id_alvo)}" title="Grava a categoria sugerida (${escapar(it.categoria_sugerida || it.categoria_id_alvo)}) direto no Bling.">Aprovar sugestão</button>`
           : "";
-        return `<div class="motivo-acoes">${aprovar}${ignorarBtn}</div>`;
+        const url = `https://www.bling.com.br/produtos.php?id=${encodeURIComponent(it.id)}`;
+        return `<div class="motivo-acoes">${aprovar}<a class="btn-mini corrigir" href="${url}" target="_blank" rel="noopener noreferrer">Corrigir no Bling ↗</a>${ignorarBtn}</div>`;
       }
       if (it.status !== "erro" && it.status !== "ignorado_variacao_invalida") return "";
       const url = `https://www.bling.com.br/produtos.php?id=${encodeURIComponent(it.id)}`;
@@ -2572,6 +2610,8 @@
     async function carregarPendentes(provider) {
       const prov = provider || $("#f-provider").value;
       const isBling = prov === "bling";
+      $("#f-classificacao").disabled = !isBling;
+      $("#f-etapa-pendencia").disabled = !isBling;
       const statusBling = STATUS_BLING.includes($("#f-status").value);
       if (isBling !== statusBling) $("#f-status").value = isBling ? "todos" : "pendente";
       const q = new URLSearchParams({ ...filtrosAtuais(), pagina: M.pagina, por_pagina: $("#f-pp").value });
@@ -2809,6 +2849,12 @@
     let atrasoBusca;
     $("#f-provider").addEventListener("change", function () {
       const provider = this.value;
+      M.plano = null;
+      M.planoRevisado = false;
+      M.aplicacaoFinalizada = false;
+      M.execucao = null;
+      $("#m-resumo-execucao").hidden = true;
+      pintarBotoesOp();
       // 1. Limpa a tabela e o estado
       $("#m-tabela").innerHTML = `<tr><td colspan="6" class="vazio">Carregando…</td></tr>`;
       M.pagina = 1;
@@ -2826,7 +2872,7 @@
       // 4. Sincroniza os cards de Taxonomia e Classificação
       motorStatus();
     });
-    ["#f-status", "#f-origem", "#f-cmin", "#f-cmax", "#f-pp"].forEach((s) =>
+    ["#f-status", "#f-origem", "#f-classificacao", "#f-etapa-pendencia", "#f-cmin", "#f-cmax", "#f-pp"].forEach((s) =>
       $(s).addEventListener("change", () => { M.pagina = 1; M.selecionados.clear(); carregarPendentes(); }));
     $("#f-busca").addEventListener("input", () => {
       clearTimeout(atrasoBusca);
@@ -2995,6 +3041,10 @@
           alert("Nenhum plano encontrado. Gere o plano de mudanças antes de aplicar.");
           return;
         }
+        if (bling && (p.aplicacao?.finalizada || p.aplicacao?.pode_aplicar === false)) {
+          alert("Este plano já foi finalizado. Gere um novo plano somente para as pendências corrigidas.");
+          return;
+        }
         const r = p.resumo || {};
         const minutos = Math.max(1, Math.ceil(Number(r.chamadas_api_estimadas || r.total_acoes || 1) / 60));
         $("#d-aplicar-resumo").innerHTML = `
@@ -3017,12 +3067,27 @@
       enfileirar({ operacao: M.aplicarOperacao, ...M.aplicarParametros }, "m-aplicar");
     });
 
+    let motorAtualizando = false;
     async function motorStatus() {
+      if (motorAtualizando) return;
+      motorAtualizando = true;
+      try {
+        await atualizarMotorStatus();
+      } finally {
+        motorAtualizando = false;
+      }
+    }
+
+    async function atualizarMotorStatus() {
       const provider = $("#f-provider").value;
       const s = await api(`/api/taxonomia/status?provider=${provider}`);
       const painel = await api("/api/painel");
+      if (provider !== plataformaAtual()) return;
+      const doProvider = (e) => e && e.operacao?.startsWith("tax-") && (e.operacao.endsWith("-bling") === (provider === "bling"));
+      const ultima = doProvider(painel.ultima) ? painel.ultima
+        : ((await api("/api/execucoes")).execucoes || []).find(doProvider);
       const tinhaExecucao = Boolean(M.execucao);
-      M.execucao = painel.execucao;
+      M.execucao = doProvider(painel.execucao) ? painel.execucao : null;
       const op = (M.execucao && M.execucao.operacao) || "";
       if (op.startsWith("tax-classificar")) M.processando = "classificar";
       else if (op.startsWith("tax-plano")) M.processando = "plano";
@@ -3030,7 +3095,9 @@
       const t = s.taxonomia;
       const chaveArvore = `${provider}|${t.versao}|${t.proposta_pendente}|${t.total_categorias ?? ""}`;
       if (M.arvoreChaveCarregada !== chaveArvore) {
-        M.arvore = await api(`/api/taxonomia/arvore-resumo?provider=${provider}`);
+        const arvore = await api(`/api/taxonomia/arvore-resumo?provider=${provider}`);
+        if (provider !== plataformaAtual()) return;
+        M.arvore = arvore;
         M.arvoreChaveCarregada = chaveArvore;
         M.arvoreChave = "";
         M.arvoreAbertas.clear();
@@ -3070,7 +3137,7 @@
           <div class="cls-kpi k-pend"><span class="rotulo">pendentes</span><span class="numero">${numeroBr(c.pendentes)}</span></div>
           <div class="cls-kpi k-taxa"><span class="rotulo">taxa auto</span><span class="numero">${pctAuto}%</span></div>
         </div>
-        ${stats ? barraClassificacao(stats, c.bloqueados) : ""}
+        ${stats ? barraClassificacao({...stats, pendencias_por_causa: c.pendencias_por_causa}, c.bloqueados) : ""}
         ${processaCls ? `<div class="processo"><span class="spinner"></span> ${avisoProcesso}</div>` : ""}
         ${bling ? "" : `<div class="acoes">
           <button type="button" class="pill" data-filtro-status="fora_do_ramo">${numeroBr(c.fora_do_ramo)} fora do ramo</button>
@@ -3081,7 +3148,9 @@
           ${c.ia && c.ia.lotes_total ? `<br>IA ${escapar(c.ia.provedor || "")}: lote ${c.ia.lotes_feitos || 0}/${c.ia.lotes_total}` : ""}
           ${c.desatualizada ? `<br><span class="badge ambar">gerada com a taxonomia v${c.taxonomia_versao}: rode Classificar</span>` : ""}</div>`
         : `<div class="rotulo titulo">${icone.grafico} ${plat} · Classificação</div><div class="meta">Nenhuma classificação ainda.</div>`;
-      M.plano = await api(`/api/taxonomia/plano?provider=${provider}`).catch(() => null);
+      const plano = await api(`/api/taxonomia/plano?provider=${provider}`).catch(() => null);
+      if (provider !== plataformaAtual()) return;
+      M.plano = plano;
       pintarStepper(t, c, bling, pctAuto, M.plano);
       pintarBotoesOp();
       $("#m-cancelar").disabled = !M.execucao;
@@ -3104,16 +3173,19 @@
           $("#m-cota-consumo").textContent = `Consumo indisponível: ${erro.message}`;
         }
       }
-      const execAlvo = M.execucao || painel.ultima;
+      const execAlvo = M.execucao || ultima;
       const ev = execAlvo && execAlvo.id
         ? await api(`/api/eventos?execucao=${execAlvo.id}&limite=120`).catch(() => null)
         : null;
       pintarLogExec(execAlvo, ev ? ev.eventos : null);
+      const resumoExec = bling && !M.execucao && execAlvo?.operacao === "tax-aplicar-bling" ? M.plano?.aplicacao : null;
+      $("#m-resumo-execucao").hidden = !resumoExec?.diario;
+      $("#m-resumo-execucao").innerHTML = resumoExec?.diario ? resumoExecucaoBling(resumoExec) : "";
       if (M.execucao) {
         const ultimo = (ev && ev.eventos || []).slice(-1)[0];
         $("#m-fila").innerHTML = `<span class="status executando">executando</span> ${escapar(M.execucao.etapa)}${ultimo ? " · " + escapar(ultimo.mensagem) : ""}`;
       } else {
-        const ult = painel.ultima;
+        const ult = ultima;
         $("#m-fila").innerHTML = ult ? `Última: ${escapar(ult.operacao)} · <span class="status ${escapar(ult.status)}">${escapar(statusTexto[ult.status] || ult.status)}</span> · ${escapar(ult.mensagem || "")}` : "Fila livre.";
       }
       const a = s.aviso_ia;
@@ -3126,7 +3198,7 @@
       if (t.proposta_pendente) {
         $("#m-banner-tax").textContent = "A taxonomia tem alterações pendentes (ex.: propostas aprovadas). Aprove a nova versão e rode Classificar para aplicar as decisões.";
       }
-      const assinatura = [c?.arquivo, c?.gerada_em, c?.decididos, c?.arquivar, t.versao, t.proposta_pendente, JSON.stringify(s.propostas)].join("|");
+      const assinatura = [c?.arquivo, c?.gerada_em, c?.decididos, c?.arquivar, t.versao, t.proposta_pendente, JSON.stringify(s.propostas), M.plano?.aplicacao?.diario, M.plano?.aplicacao?.status, M.plano?.aplicacao?.acumulado?.aplicados].join("|");
       if (assinatura !== M.assinatura || (tinhaExecucao && !M.execucao) || (bling && M.execucao && M.subaba === "organizacao")) {
         const mudouTax = M.assinatura.split("|")[4] !== String(t.versao) || M.assinatura.split("|")[5] !== String(t.proposta_pendente);
         M.assinatura = assinatura;
@@ -3134,6 +3206,13 @@
         if (M.subaba === "organizacao") await carregarPendentes();
         if (M.subaba === "expansao") await carregarPropostas();
       }
+    }
+
+    function resumoExecucaoBling(aplicacao) {
+      const e = aplicacao.execucao, a = aplicacao.acumulado;
+      const percentual = a.total ? (100 * a.aplicados / a.total).toFixed(1).replace(".", ",") : "0,0";
+      return `<strong>Resumo desta execução:</strong> ${numeroBr(e.sucessos)} sucessos, ${numeroBr(e.falhas)} falhas, ${numeroBr(e.pulados)} pulados (inclui checkpoints).<br>` +
+        `<strong>Total acumulado no plano e na revisão:</strong> ${numeroBr(a.aplicados)} de ${numeroBr(a.total)} aplicados (${percentual}%).`;
     }
 
     function pintarLogExec(exec, eventos) {
@@ -3161,8 +3240,11 @@
       const bloq = Number((c && c.bloqueados) || 0);
       const planoRevisado = Boolean(bling && plano?.revisao?.concluida && plano.classificacao === c?.arquivo);
       M.planoRevisado = planoRevisado;
+      const finalizada = Boolean(bling && plano?.aplicacao?.finalizada);
+      const pendencias = Number(plano?.aplicacao?.acumulado?.restantes || 0);
+      M.aplicacaoFinalizada = finalizada;
       const feito = bling
-        ? [true, Boolean(c && !c.parcial), planoRevisado, false]
+        ? [true, Boolean(c && !c.parcial), planoRevisado, finalizada]
         : [Boolean(t.aprovada), Boolean(c && !c.parcial && !c.desatualizada), Boolean(c && !c.parcial && c.pendentes === 0), false];
       const metas = bling ? [
         `Snapshot via API do Bling · ${numeroBr(t.total_categorias || 0)} categorias.`,
@@ -3175,13 +3257,16 @@
         c ? `<strong>${numeroBr(c.pendentes)}</strong> pendente(s) na tabela. No fim, gere o plano.` : "Classifique antes de revisar.",
         "Envia o plano mais recente para a Nuvemshop (pede confirmação).",
       ];
+      if (finalizada) {
+        metas[3] = `${pendencias ? `<span class="badge ambar">${numeroBr(pendencias)} pendências</span><br>` : ""}Aplicação finalizada. ${pendencias ? "Revise os motivos na tabela e gere um novo plano somente para os itens corrigidos." : "Todos os produtos foram aplicados."}`;
+      }
       const atual = feito.indexOf(false);
       feito.forEach((ok, i) => {
         const li = $(`#m-passo-${i + 1}`);
         li.classList.toggle("feito", ok);
         li.classList.toggle("atual", i === atual);
         li.classList.toggle("pendente", !ok && i !== atual);
-        li.querySelector(".passo-agora").textContent = ok ? "Concluída" : "Próximo";
+        li.querySelector(".passo-agora").textContent = i === 3 && finalizada && pendencias ? "Concluída com Pendências" : ok ? "Concluída" : "Próximo";
         li.querySelector(".passo-num").textContent = ok ? "✓" : String(i + 1);
         li.setAttribute("aria-current", i === atual ? "step" : "false");
         $(`#m-passo-${i + 1}-meta`).innerHTML = metas[i];

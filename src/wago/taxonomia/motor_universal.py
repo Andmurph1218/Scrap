@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from requests import Timeout
 
 from wago.taxonomia.id_resolver import IDResolver
 from wago.taxonomia.plano_validator import validar_plano
@@ -45,6 +48,70 @@ ACAO_FASE = {
     "verificar_vazia": "verificar",
     "excluir": "excluir",
 }
+
+
+def classificar_erro(http_status: int | None, mensagem: str = "") -> str:
+    if http_status in (400, 422):
+        return "dados_produto_validacao"
+    if http_status in (401, 403):
+        return "autenticacao_permissao"
+    if http_status == 429 or (http_status is not None and 500 <= http_status < 600):
+        return "rede_rate_limit_indisponibilidade"
+    if http_status in (None, 0) and any(t in mensagem.lower() for t in ("timeout", "falha de rede", "falha_rede", "connectionerror")):
+        return "rede_rate_limit_indisponibilidade"
+    return "nao_classificado"
+
+
+def _texto_seguro(valor: str) -> str:
+    valor = re.sub(r"(?i)\bBearer\s+[^\s,;\"']+", "Bearer [REMOVIDO]", valor)
+    return re.sub(r'''(?i)\b(access[_-]?token|refresh[_-]?token|client[_-]?secret|password|senha|authorization|cookie|api[_-]?key)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n,;]+)''',
+                  r"\1=[REMOVIDO]", valor)
+
+
+def sanitizar_corpo(corpo: Any) -> Any:
+    restantes = 200
+
+    def limpar(valor, profundidade=0):
+        nonlocal restantes
+        if restantes <= 0 or profundidade > 6:
+            return {"truncado": True}
+        restantes -= 1
+        if isinstance(valor, dict):
+            saida = {}
+            for chave, conteudo in list(valor.items())[:30]:
+                nome = re.sub(r"[^a-z]", "", str(chave).lower())
+                chave_segura = _texto_seguro(str(chave))[:128]
+                saida[chave_segura] = "[REMOVIDO]" if any(s in nome for s in (
+                    "token", "secret", "password", "senha", "authorization", "cookie", "apikey")) else limpar(conteudo, profundidade + 1)
+            if len(valor) > 30:
+                saida["_truncamento"] = {"campos_omitidos": len(valor) - 30}
+            return saida
+        if isinstance(valor, list):
+            saida = [limpar(v, profundidade + 1) for v in valor[:30]]
+            if len(valor) > 30:
+                saida.append({"truncado": True, "itens_omitidos": len(valor) - 30})
+            return saida
+        if valor is None or isinstance(valor, (bool, int, float)):
+            return valor
+        texto = _texto_seguro(str(valor))
+        return texto if len(texto) <= 512 else {"valor": texto[:512], "truncado": True, "caracteres_omitidos": len(texto) - 512}
+
+    return limpar(corpo)
+
+
+def detalhar_erro(exc: Exception, provider: str, acao: dict, snapshot: dict | None = None) -> dict:
+    status = exc.status if isinstance(exc, ErroMarketplace) else None
+    if isinstance(exc, (Timeout, TimeoutError)):
+        status = 0
+    mensagem = f"{type(exc).__name__}: {exc}"
+    produto = acao.get("produto")
+    return {
+        "erro": _texto_seguro(mensagem)[:1024],
+        "http_status": status, "provider": provider, "produto_id": produto,
+        "sku": acao.get("sku") or (snapshot or {}).get("sku"), "acao": acao.get("acao"),
+        "corpo_sanitizado": sanitizar_corpo(getattr(exc, "corpo", None)),
+        "classificacao": classificar_erro(status, mensagem),
+    }
 
 
 def carregar_diario_agnostico(arquivo: Path) -> dict:
@@ -218,7 +285,8 @@ class AplicadorUniversal:
                         if ref and ref.startswith("novo:"):
                             self.diario.dados["refs"][ref] = resultado["categoria"]
                 except Exception as exc:  # noqa: BLE001 — uma ação nunca derruba o lote
-                    item.update(status="falha", erro=f"{type(exc).__name__}: {exc}"[:300])
+                    item.update(status="falha", **detalhar_erro(
+                        exc, self.provider.nome, acao, self.snapshot_antes.get(acao.get("produto"))))
                     falhas += 1
                     if acao["acao"] == "verificar_vazia":
                         verificacoes_falhas.add(acao["categoria"])
@@ -347,7 +415,8 @@ class AplicadorUniversal:
         pid = acao["produto"]
         # snapshot_antes usa chaves "categorias" e "publicado" (conforme fixture de teste)
         antes_cats = list(self.snapshot_antes.get(pid, {}).get("categorias", []))
-        self.provider.atualizar_produto(pid, {"categorias": acao["para"]})
+        atualizar = self.provider.atualizar_produto_parcial if self.provider.nome == "bling" else self.provider.atualizar_produto
+        atualizar(pid, {"categorias": acao["para"]})
         depois = self._obter_produto(pid)
         return {
             "produto": pid,

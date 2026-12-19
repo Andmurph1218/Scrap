@@ -1075,6 +1075,7 @@ def aplicar_acoes_universal(
             puladas += 1
         else:
             from wago.marketplaces.base import ErroRateLimit
+            from wago.taxonomia.motor_universal import detalhar_erro
 
             tentativa_429 = 0
             while True:
@@ -1103,11 +1104,15 @@ def aplicar_acoes_universal(
                 except ErroRateLimit as exc:
                     if bling:
                         diario.dados["proxima_seq"] = acao["seq"]
+                        item.update(status="pausada", **detalhar_erro(
+                            exc, provider.nome, acao, (antes_produtos or {}).get(acao.get("produto"))))
+                        diario.registrar(item)
                         _registrar_pausa_bling(diario, exc, log)
                         break
                     tentativa_429 += 1
                     if tentativa_429 > 3 or (cancelado and cancelado()):
-                        item.update(status="falha", erro=f"{type(exc).__name__}: {exc}"[:300])
+                        item.update(status="falha", **detalhar_erro(
+                            exc, provider.nome, acao, (antes_produtos or {}).get(acao.get("produto"))))
                         falhas += 1
                         if acao["acao"] == "verificar_vazia":
                             verificacoes_falhas.add(acao["categoria"])
@@ -1121,10 +1126,11 @@ def aplicar_acoes_universal(
                     log(f"  #{acao['seq']} {acao['acao']}: limite do Bling (429) — nova tentativa em {espera}s ({tentativa_429}/3)")
                     time.sleep(espera)
                 except Exception as exc:  # noqa: BLE001
-                    item.update(status="falha", erro=f"{type(exc).__name__}: {exc}"[:300])
+                    item.update(status="falha", **detalhar_erro(
+                        exc, provider.nome, acao, (antes_produtos or {}).get(acao.get("produto"))))
                     corpo = getattr(exc, "corpo", None)
                     if bling and isinstance(corpo, dict) and corpo.get("tipo") == "falha_rede":
-                        item.update(produto=acao.get("produto"), falha_rede=corpo)
+                        item.update(produto=acao.get("produto"), falha_rede=item["corpo_sanitizado"])
                     falhas += 1
                     if acao["acao"] == "verificar_vazia":
                         verificacoes_falhas.add(acao["categoria"])

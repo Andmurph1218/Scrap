@@ -9,6 +9,7 @@ Sobreposições gravadas pelo operador (nunca alteram o arquivo de classificaç�
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable
@@ -452,17 +453,99 @@ def _itens_bloqueados_bling() -> list[dict]:
     return produtos
 
 
+def _ultima_aplicacao_bling(plano: str | None = None) -> dict:
+    arquivos = sorted((_pasta() / "aplicacoes").glob("aplicacao*.json"),
+                      key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    for arquivo in arquivos:
+        cabecalho = _ler(arquivo)
+        if cabecalho.get("provider") != "bling" or (plano and cabecalho.get("plano") != plano):
+            continue
+        dados = dict(cabecalho)
+        jsonl = arquivo.with_name(Path(dados.get("acoes_arquivo") or arquivo.with_suffix(".acoes.jsonl").name).name)
+        if jsonl.exists():
+            acoes = []
+            for linha in jsonl.read_text(encoding="utf-8").splitlines():
+                if linha.strip():
+                    try:
+                        acoes.append(json.loads(linha))
+                    except ValueError:
+                        continue
+            dados["acoes"] = acoes
+        dados["arquivo"] = arquivo.name
+        return dados
+    return {}
+
+
+def _itens_diario_bling() -> list[dict]:
+    diario = _ultima_aplicacao_bling()
+    plano = _ler(_pasta() / "planos" / Path(diario.get("plano") or "ausente").name)
+    acoes = {a["seq"]: a for fase in plano.get("fases", {}).values() for a in fase}
+    classificados = {int(r["produto_id"]): r for r in (ultima_classificacao("bling") or {}).get("resultados", [])}
+    itens = []
+    for acao in diario.get("acoes", []):
+        if acao.get("status") not in ("falha", "pulada", "pausada"):
+            continue
+        prevista = acoes.get(acao.get("seq"), {})
+        pid = acao.get("produto_id") or acao.get("produto") or prevista.get("produto")
+        if not pid:
+            continue
+        r = classificados.get(int(pid), {})
+        alvo, nome_categoria = r.get("categoria_id"), r.get("categoria_nome")
+        para = prevista.get("para")
+        if alvo is None and isinstance(para, list) and len(para) == 1 and prevista.get("produto") == int(pid):
+            alvo = para[0]
+            if isinstance(alvo, int) and not isinstance(alvo, bool):
+                alvo = next((chave for chave, valor in _carregar_bling_mapping().items() if valor == alvo), None)
+            elif not isinstance(alvo, str):
+                alvo = None
+            nome_categoria = prevista.get("categoria_nome")
+        itens.append({**{k: acao[k] for k in ("http_status", "classificacao", "corpo_sanitizado", "provider", "sku", "acao") if k in acao},
+                      "id": int(pid), "nome": r.get("nome") or acao.get("nome") or prevista.get("nome") or str(pid),
+                      "skus": r.get("skus") or [], "status": "erro", "origem": "aplicacao",
+                      "motivo_bloqueio": acao.get("erro") or "Produto não aplicado",
+                      "categoria_sugerida": nome_categoria, "categoria_id_alvo": alvo})
+    return itens
+
+
 def _todos_bling() -> list[dict]:
     """Fila unificada do Bling: bloqueados da aplicação primeiro, depois a revisão de regras."""
     from wago.taxonomia.confirmacoes_bling import confirmados, reabertos
 
     atribuidos = confirmados()
     itens = {}
-    for item in _itens_bloqueados_bling() + _itens_revisao_bling() + reabertos():
-        pid = int(item["id"])
-        if pid not in atribuidos:
-            itens.setdefault(pid, item)
+    fontes = ((_itens_diario_bling(), "ultima_execucao"), (_itens_bloqueados_bling(), "historico"),
+              (_itens_revisao_bling() + reabertos(), "revisao"))
+    for fonte, etapa in fontes:
+        for item in fonte:
+            pid = int(item["id"])
+            if pid not in atribuidos:
+                itens.setdefault(pid, _pendencia_bling(item, etapa))
     return list(itens.values())
+
+
+def _pendencia_bling(item: dict, etapa: str) -> dict:
+    from wago.taxonomia.motor_universal import classificar_erro
+
+    item = {**item, "etapa_pendencia": etapa}
+    if item.get("status") == "revisao":
+        return item
+    mensagem = item.get("motivo_bloqueio") or ""
+    http_status = item.get("http_status")
+    if http_status is None:
+        legado = re.search(r"\bHTTP\s+(\d{1,3})\b", mensagem, re.IGNORECASE)
+        http_status = int(legado[1]) if legado else None
+    variacao = item.get("status") == "ignorado_variacao_invalida"
+    classificacao = ("dados_produto_validacao" if variacao else classificar_erro(http_status, mensagem))
+    item.update(http_status=http_status, classificacao=classificacao,
+                causa="variacao_invalida" if variacao else classificacao)
+    return item
+
+
+def _pendencias_por_causa(itens: list[dict]) -> list[dict]:
+    grupos = Counter((i.get("etapa_pendencia"), i.get("causa"), i.get("classificacao"))
+                     for i in itens if i.get("status") != "revisao")
+    return [{"etapa_pendencia": etapa, "causa": causa, "classificacao": classe, "total": n}
+            for (etapa, causa, classe), n in sorted(grupos.items())]
 
 
 def _filtrar_bling(itens: list[dict], filtros: dict[str, Any]) -> list[dict]:
@@ -476,6 +559,12 @@ def _filtrar_bling(itens: list[dict], filtros: dict[str, Any]) -> list[dict]:
     saida = []
     for it in itens:
         if status not in ("todos", it.get("status")):
+            continue
+        if filtros.get("classificacao") and filtros["classificacao"] != it.get("classificacao"):
+            continue
+        if filtros.get("etapa_pendencia") and filtros["etapa_pendencia"] != it.get("etapa_pendencia"):
+            continue
+        if filtros.get("origem") and filtros["origem"] != it.get("origem"):
             continue
         if not cmin <= float(it.get("confianca") or 0) <= cmax:
             continue
@@ -500,10 +589,11 @@ def pendentes_bling(filtros: dict[str, Any] | None = None) -> dict[str, Any]:
         universo.update(int(a["produto"]) for a in plano.get("fases", {}).get("mover", []) if a.get("produto"))
     aplicacao = {"aplicados": len(aplicados), "restantes": len(universo - aplicados), "total": len(universo)}
     todos = [i for i in base if str(i.get("id")) not in ocultar]
+    pendencias_por_causa = _pendencias_por_causa(todos)
     if not todos:
         return {"itens": [], "total": 0, "pagina": 1, "paginas": 1,
-                "aplicacao": aplicacao,
-                "facetas": {"status": {}, "origem": {}}, "total_plataforma": 0}
+                "aplicacao": aplicacao, "pendencias_por_causa": pendencias_por_causa,
+                "facetas": {"status": {}, "origem": {}, "classificacao": {}, "etapa_pendencia": {}}, "total_plataforma": 0}
     filtrados = _ordenar_pendentes(_filtrar_bling(todos, filtros), filtros)
     try:
         por_pagina = min(max(int(filtros.get("por_pagina") or 100), 10), 500)
@@ -517,7 +607,10 @@ def pendentes_bling(filtros: dict[str, Any] | None = None) -> dict[str, Any]:
         "total": len(filtrados), "pagina": pagina, "paginas": paginas,
         "total_plataforma": len(todos),
         "aplicacao": aplicacao,
+        "pendencias_por_causa": pendencias_por_causa,
         "facetas": {
+            "classificacao": dict(Counter(i["classificacao"] for i in todos if i.get("classificacao"))),
+            "etapa_pendencia": dict(Counter(i["etapa_pendencia"] for i in todos)),
             "status": dict(Counter(i.get("status", "revisao") for i in todos)),
             "origem": dict(Counter(i.get("origem", "") for i in todos if i.get("status") == "revisao")),
         },
@@ -548,11 +641,13 @@ def _resumo_classificacao(dados: dict, st: dict, provider: str) -> dict:
     pend = int(resumo.get("aguardando_revisao") or dados.get("para_revisao")
                or sum(1 for r in resultados if r.get("status") == STATUS_REVISAO))
     por_raiz: list[dict] = []
+    pendencias_por_causa = []
     bloqueados = 0
     if provider == "bling":
         fila = _todos_bling()
         pend = sum(i.get("status") == "revisao" for i in fila)
         bloqueados = sum(i.get("status") != "revisao" for i in fila)
+        pendencias_por_causa = _pendencias_por_causa(fila)
     else:
         dec, arq = decisoes(), arquivar()
         base = _base_revisao(dados)
@@ -572,6 +667,7 @@ def _resumo_classificacao(dados: dict, st: dict, provider: str) -> dict:
         "decididos": len(decisoes()) if provider != "bling" else 0,
         "arquivar": len(arquivar(provider)),
         "bloqueados": bloqueados,
+        "pendencias_por_causa": pendencias_por_causa,
         "pendentes_por_raiz": por_raiz,
         "ia": {k: (dados.get("ia") or {}).get(k) for k in
                ("provedor", "modelo", "lotes_feitos", "lotes_total", "chamadas", "pausas_cota")}
@@ -740,9 +836,29 @@ def resumo_plano(provider: str = "nuvemshop") -> dict[str, Any]:
         revisao["concluida"] = bool(snapshot and snapshot.name == Path(plano.get("snapshot_fonte") or "").name
                                     and plano.get("classificacao") == atual.get("_arquivo")
                                     and not atual.get("parcial"))
+    aplicacao = {}
+    if provider == "bling":
+        diario = _ultima_aplicacao_bling(planos[-1].name)
+        acoes = diario.get("acoes", [])
+        sucessos_herdados = max(0, sum(a.get("status") == "ok" for a in acoes) - int(diario.get("ok") or 0))
+        from wago.taxonomia.confirmacoes_bling import confirmados
+
+        produtos_plano = {int(a["produto"]) for fase in plano.get("fases", {}).values() for a in fase if a.get("produto")}
+        repetidos = len(produtos_plano.intersection(confirmados()))
+        finalizada = diario.get("status") in ("concluida", "concluida_com_falhas")
+        aplicacao = {
+            "diario": diario.get("arquivo"), "status": diario.get("status"),
+            "pode_aplicar": not finalizada and (bool(diario) or repetidos == 0),
+            "produtos_ja_aplicados": repetidos,
+            "finalizada": finalizada,
+            "execucao": {"sucessos": int(diario.get("ok") or 0), "falhas": int(diario.get("falhas") or 0),
+                         "pulados": int(diario.get("puladas") or 0) + sucessos_herdados},
+            "acumulado": pendentes_bling()["aplicacao"],
+        }
     return {
         "existe": True,
         "arquivo": planos[-1].name,
+        "aplicacao": aplicacao,
         "gerado_em": plano.get("gerado_em"),
         "taxonomia_versao": plano.get("taxonomia_versao"),
         "classificacao": plano.get("classificacao"),

@@ -14,6 +14,91 @@ def ambiente(tmp_path, monkeypatch):
     return tmp_path
 
 
+def test_painel_bling_inclui_falhas_do_diario_e_separa_totais(ambiente, monkeypatch):
+    from wago.taxonomia.confirmacoes_bling import confirmar
+
+    (ambiente / "planos").mkdir()
+    (ambiente / "aplicacoes").mkdir()
+    acoes = [{"seq": i, "acao": "mover_produto", "produto": i + 100, "para": [10]} for i in range(1, 4)]
+    plano = {"fases": {"mover": acoes}}
+    (ambiente / "planos/plano-bling-teste.json").write_text(json.dumps(plano))
+    diario = {"provider": "bling", "tipo": "aplicacao", "plano": "plano-bling-teste.json",
+              "status": "concluida_com_falhas", "ok": 1, "falhas": 1, "puladas": 0,
+              "acoes": [{"seq": 1, "status": "ok"}, {"seq": 2, "status": "ok"},
+                        {"seq": 3, "status": "falha", "erro": "HTTP 0: ReadTimeout"}]}
+    (ambiente / "aplicacoes/aplicacao-bling-teste.json").write_text(json.dumps(diario))
+    confirmar(101, [10])
+    confirmar(102, [10])
+    dados = tx.pendentes_bling()
+    erro = next(i for i in dados["itens"] if i["id"] == 103)
+    assert erro["status"] == "erro"
+    assert "ReadTimeout" in erro["motivo_bloqueio"]
+    assert dados["total"] == dados["aplicacao"]["restantes"] == 3
+    resumo = tx.resumo_plano("bling")["aplicacao"]
+    assert resumo["finalizada"] is True
+    assert resumo["execucao"] == {"sucessos": 1, "falhas": 1, "pulados": 1}
+    assert resumo["acumulado"] == {"aplicados": 2, "restantes": 3, "total": 5}
+    (ambiente / "planos/plano-bling-novo.json").write_text(json.dumps(plano))
+    novo = tx.resumo_plano("bling")["aplicacao"]
+    assert novo["finalizada"] is False
+    assert novo["pode_aplicar"] is False
+    assert novo["produtos_ja_aplicados"] == 2
+    novo_plano = {"fases": {"mover": [acoes[-1]]}}
+    (ambiente / "planos/plano-bling-pendencias.json").write_text(json.dumps(novo_plano))
+    assert tx.resumo_plano("bling")["aplicacao"]["pode_aplicar"] is True
+
+
+@pytest.mark.parametrize("recente,para,esperado", [
+    (None, ["sensor"], "sensor"),
+    ({"categoria_id": None}, ["sensor"], "sensor"),
+    ({"categoria_id": "rele", "categoria_nome": "Relés"}, ["sensor"], "rele"),
+    (None, [], None),
+    (None, ["sensor", "rele"], None),
+])
+def test_alvo_diario_recuperado_sem_classificacao(ambiente, monkeypatch, recente, para, esperado):
+    (ambiente / "planos").mkdir()
+    (ambiente / "planos/plano.json").write_text(json.dumps({"fases": {"mover": [
+        {"seq": 1, "produto": 123, "para": para, "nome": "Sensor teste", "categoria_nome": "Sensores"}]}}))
+    monkeypatch.setattr(tx, "_ultima_aplicacao_bling", lambda: {"plano": "plano.json", "acoes": [
+        {"seq": 1, "status": "falha", "erro": "HTTP 400: inválido"}]})
+    monkeypatch.setattr(tx, "ultima_classificacao", lambda _: {"resultados": [{"produto_id": 123, **recente}]} if recente else None)
+    item = tx._itens_diario_bling()[0]
+    assert item["categoria_id_alvo"] == esperado
+    if esperado == "sensor":
+        assert item["nome"] == "Sensor teste"
+        assert item["categoria_sugerida"] == "Sensores"
+
+
+def test_pendencias_separam_causa_etapa_e_filtros(ambiente, monkeypatch):
+    monkeypatch.setattr(tx, "_itens_revisao_bling", lambda: [])
+    historicos = ([{"id": i, "status": "ignorado_variacao_invalida", "motivo_bloqueio": "Revisão Manual: Variação"} for i in range(2163)]
+                  + [{"id": i, "status": "erro", "motivo_bloqueio": "HTTP 400: inválido"} for i in range(2163, 2388)])
+    atuais = [{"id": i, "status": "erro", "motivo_bloqueio": "ErroMarketplace: HTTP 400: inválido"} for i in range(2388, 2778)]
+    monkeypatch.setattr(tx, "_itens_bloqueados_bling", lambda: historicos)
+    monkeypatch.setattr(tx, "_itens_diario_bling", lambda: atuais)
+    dados = tx.pendentes_bling()
+    assert dados["total"] == 2778
+    grupos = {(r["etapa_pendencia"], r["causa"]): r["total"] for r in dados["pendencias_por_causa"]}
+    assert grupos == {("historico", "variacao_invalida"): 2163,
+                      ("historico", "dados_produto_validacao"): 225,
+                      ("ultima_execucao", "dados_produto_validacao"): 390}
+    filtrados = tx.pendentes_bling({"status": "erro", "classificacao": "dados_produto_validacao", "etapa_pendencia": "historico"})
+    assert filtrados["total"] == 225
+    assert len(tx.bling_ids_por_filtro({"etapa_pendencia": "ultima_execucao"})) == 390
+    assert tx._resumo_classificacao({}, {}, "bling")["pendencias_por_causa"] == dados["pendencias_por_causa"]
+
+
+def test_pendencias_deduplicadas_preservam_erro_atual(ambiente, monkeypatch):
+    monkeypatch.setattr(tx, "_itens_revisao_bling", lambda: [])
+    monkeypatch.setattr(tx, "_itens_bloqueados_bling", lambda: [{"id": 99, "status": "erro", "motivo_bloqueio": "HTTP 400: antigo"}])
+    monkeypatch.setattr(tx, "_itens_diario_bling", lambda: [{"id": 99, "status": "erro", "http_status": 403, "motivo_bloqueio": "sem permissão"}])
+    dados = tx.pendentes_bling()
+    assert dados["total"] == 1
+    erro = next(i for i in dados["itens"] if i["id"] == 99)
+    assert erro["etapa_pendencia"] == "ultima_execucao"
+    assert erro["classificacao"] == "autenticacao_permissao"
+
+
 def test_confirmacao_persistente_remove_da_revisao_e_deduplica(ambiente):
     from wago.taxonomia.confirmacoes_bling import confirmar, confirmados
 

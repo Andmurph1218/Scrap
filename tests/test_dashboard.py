@@ -26,6 +26,39 @@ from wago.dashboard.store import Store  # noqa: E402
 from wago.images import baixar_imagens_lote  # noqa: E402
 
 
+def test_ui_bling_pendencias_por_causa_e_etapa():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node necessário para validar o JavaScript do painel")
+    html = (ROOT / "src/wago/dashboard/static/index.html").read_text(encoding="utf-8")
+    assert "Erro / bloqueado" not in html
+    assert 'id="f-classificacao"' in html and 'id="f-etapa-pendencia"' in html
+    barra = html[html.index("    function barraClassificacao("):html.index("    async function carregarCategorias(")]
+    badge = html[html.index("    function badgeHtml("):html.index("    function confClasse(")]
+    codigo = '''
+        const assert = require('node:assert/strict');
+        const M = {}, numeroBr = String, escapar = String;
+    '''
+    verificar = r'''
+        const grupos = [
+          {etapa_pendencia:'historico',causa:'variacao_invalida',classificacao:'dados_produto_validacao',total:2163},
+          {etapa_pendencia:'historico',causa:'dados_produto_validacao',classificacao:'dados_produto_validacao',total:225},
+          {etapa_pendencia:'ultima_execucao',causa:'dados_produto_validacao',classificacao:'dados_produto_validacao',total:390}];
+        const texto = barraClassificacao({total:3000,pendencias_por_causa:grupos},2778);
+        for (const n of ['2163','225','390']) assert.ok(texto.includes(n));
+        assert.match(texto,/Pendências por causa/);
+        const b = badgeHtml({status:'erro',classificacao:'rede_rate_limit_indisponibilidade',etapa_pendencia:'ultima_execucao'});
+        assert.match(b,/Rede \/ rate limit/);
+        assert.match(b,/Falha da última execução/);
+        const h = badgeHtml({status:'erro',classificacao:'dados_produto_validacao',etapa_pendencia:'historico'});
+        assert.match(h,/Bloqueio histórico pendente/);
+    '''
+    subprocess.run([node, "-e", codigo + barra + badge + verificar], check=True, capture_output=True, text=True)
+
+
 def test_stepper_conclui_apenas_revisao_do_plano_atual():
     import shutil
     import subprocess
@@ -59,8 +92,58 @@ def test_stepper_conclui_apenas_revisao_do_plano_atual():
         pintarStepper({},{...c,arquivo:'nova.json'},true,'94',p);
         assert.equal(M.planoRevisado,false);
         assert.equal(nos['#m-passo-3'].classList.feito,false);
+        p.aplicacao = {finalizada:true, acumulado:{restantes:4653}};
+        pintarStepper({},c,true,'94',p);
+        assert.equal(nos['#m-passo-4'].classList.feito,true);
+        assert.equal(nos['#m-passo-4'].classList.atual,false);
+        assert.equal(nos['#m-passo-4'].querySelector('.passo-agora').textContent,'Concluída com Pendências');
+        assert.match(nos['#m-passo-4-meta'].innerHTML,/badge ambar/);
+        assert.equal(M.aplicacaoFinalizada,true);
+        p.aplicacao = {finalizada:false};
+        pintarStepper({},c,true,'94',p);
+        assert.equal(M.aplicacaoFinalizada,false);
+        assert.equal(nos['#m-passo-4'].classList.feito,false);
     '''
     subprocess.run([node, "-e", ambiente + codigo + verificacao], check=True, capture_output=True, text=True)
+
+
+def test_bling_finalizado_desabilita_reaplicacao_e_exibe_resumos_distintos():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node necessário para validar o JavaScript do painel")
+    html = (ROOT / "src/wago/dashboard/static/index.html").read_text(encoding="utf-8")
+    botoes = html[html.index("    function pintarBotoesOp("):html.index("    async function enfileirar(")]
+    resumo = html[html.index("    function resumoExecucaoBling("):html.index("    function pintarLogExec(")]
+    acoes = html[html.index("    function acoesRapidasHtml("):html.index("    function vazioHtml(")]
+    codigo = '''
+        const assert = require('node:assert/strict');
+        const M = {planoRevisado:true,aplicacaoFinalizada:true};
+        const numeroBr = String, escapar = String;
+        let bling = true;
+        const ehBling = () => bling;
+        const botao = {id:'m-aplicar',dataset:{},classList:{toggle() {}},hasAttribute() {return false;}};
+        const document = {querySelectorAll() {return [botao];}};
+    '''
+    verificar = r'''
+        pintarBotoesOp(); assert.equal(botao.disabled,true);
+        M.aplicacaoFinalizada = false;
+        pintarBotoesOp(); assert.equal(botao.disabled,false);
+        bling = false; M.aplicacaoFinalizada = true;
+        pintarBotoesOp(); assert.equal(botao.disabled,false);
+        const texto = resumoExecucaoBling({execucao:{sucessos:2051,falhas:390,pulados:29462},
+            acumulado:{aplicados:31514,total:36167,restantes:4653}});
+        assert.match(texto,/2051 sucessos, 390 falhas, 29462 pulados/);
+        assert.match(texto,/31514 de 36167 aplicados/);
+        for (const status of ['erro','revisao','ignorado_variacao_invalida']) {
+            const a = acoesRapidasHtml({id:123,status});
+            assert.match(a,/Corrigir no Bling/); assert.match(a,/data-ignorar="123"/);
+            assert.equal(a.includes('produtos.php?id=123'),true);
+        }
+    '''
+    subprocess.run([node, "-e", codigo + botoes + resumo + acoes + verificar], check=True, capture_output=True, text=True)
 
 
 def test_registro_externo_concluido_nao_entra_na_fila_e_preserva_historico(tmp_path):

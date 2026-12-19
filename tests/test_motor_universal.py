@@ -459,6 +459,106 @@ def snapshot_antes_exemplo():
 # Testes Task 2: DiarioAgnostico
 # =============================================================================
 
+@pytest.mark.parametrize("falha", [None, ErroMarketplace(400, "categoria inválida"),
+                                   ErroMarketplace(405, "PATCH não suportado"),
+                                   ErroMarketplace(501, "PATCH não implementado")])
+def test_mover_bling_usa_patch_sem_fallback_put(tmp_path, falha):
+    from unittest.mock import Mock
+    from wago.marketplaces.bling_provider import BlingProvider
+
+    client = Mock()
+    client.requisitar.side_effect = falha
+    provider = BlingProvider(client=client)
+    diario = DiarioAgnostico(tmp_path / "patch.json", {"provider": "bling"})
+    motor = AplicadorUniversal(provider, None, diario, {})
+    motor._obter_produto = Mock(return_value={"categorias": [42]})
+    if falha:
+        with pytest.raises(ErroMarketplace):
+            motor._mover_produto({"produto": 123, "para": [42]})
+        motor._obter_produto.assert_not_called()
+    else:
+        assert motor._mover_produto({"produto": 123, "para": [42]})["depois"] == {"categorias": [42]}
+    client.requisitar.assert_called_once_with("PATCH", "/produtos/123", json={"categoria": {"id": 42}})
+
+
+@pytest.mark.parametrize("status,classe", [
+    (400, "dados_produto_validacao"), (422, "dados_produto_validacao"),
+    (429, "rede_rate_limit_indisponibilidade"), (503, "rede_rate_limit_indisponibilidade"),
+    (401, "autenticacao_permissao"), (403, "autenticacao_permissao"),
+    (404, "nao_classificado"),
+])
+def test_diario_persiste_erro_estruturado(tmp_path, provider_nuvemshop, monkeypatch, status, classe):
+    from unittest.mock import Mock
+
+    diario = DiarioAgnostico(tmp_path / "erro.json", {"provider": "nuvemshop"})
+    motor = AplicadorUniversal(provider_nuvemshop, Mock(), diario, {123: {"sku": "SKU-123"}}, log=lambda _: None)
+    corpo = {"error": {"message": "x" * 2000, "fields": [{"field": "categoria", "message": "inválida"}],
+                       "access_token": "segredo-token", "Authorization": "Bearer segredo-bearer"}}
+    motor._executar_acao = Mock(side_effect=ErroMarketplace(status, "falhou", corpo))
+    motor.executar([{"seq": 1, "acao": "mover_produto", "produto": 123, "para": [42]}])
+    item = carregar_diario_agnostico(diario.caminho)["acoes"][0]
+    assert item["http_status"] == status
+    assert item["provider"] == "nuvemshop"
+    assert item["produto_id"] == 123 and item["sku"] == "SKU-123"
+    assert item["acao"] == "mover_produto" and item["classificacao"] == classe
+    assert item["corpo_sanitizado"]["error"]["fields"][0]["field"] == "categoria"
+    assert item["corpo_sanitizado"]["error"]["message"]["truncado"] is True
+    assert "segredo" not in json.dumps(item)
+
+
+@pytest.mark.parametrize("status", [400, 403, 429, 503])
+def test_fluxo_bling_delegado_persiste_detalhes(tmp_path, monkeypatch, taxonomia_v8_para_motor, status):
+    from unittest.mock import Mock
+    from wago.taxonomia import modelo
+    from wago.marketplaces.bling_provider import BlingProvider
+    from wago.marketplaces.base import ErroRateLimit
+
+    monkeypatch.setattr(modelo, "TAXONOMIA", tmp_path)
+    client = Mock()
+    client.limiter.conta = "conta-teste"
+    erro = ErroRateLimit if status == 429 else ErroMarketplace
+    client.requisitar.side_effect = erro(status, "falhou", {"error": {"fields": [{"field": "categoria"}], "refresh_token": "segredo"}})
+    provider = BlingProvider(client=client)
+    diario = DiarioAgnostico(tmp_path / "bling.json", {"provider": "bling"})
+    resolver = IDResolver("bling", taxonomia_v8_para_motor, {"cat1": 1000}, {})
+    motor = AplicadorUniversal(provider, resolver, diario, {123: {"sku": "SKU-123", "categorias": []}}, log=lambda _: None)
+    motor.executar([{"seq": 1, "acao": "mover_produto", "produto": 123, "para": ["cat1"]}])
+    client.requisitar.assert_called_once_with("PATCH", "/produtos/123", json={"categoria": {"id": 1000}})
+    item = carregar_diario_agnostico(diario.caminho)["acoes"][0]
+    assert item["http_status"] == status and item["provider"] == "bling"
+    assert item["produto_id"] == 123 and item["sku"] == "SKU-123"
+    assert item["corpo_sanitizado"]["error"]["fields"] == [{"field": "categoria"}]
+    assert "segredo" not in json.dumps(item)
+    assert item["status"] == ("pausada" if status == 429 else "falha")
+
+
+def test_sanitizacao_preserva_json_limita_campos_e_remove_credenciais():
+    from wago.taxonomia.motor_universal import sanitizar_corpo, detalhar_erro
+
+    corpo = {"mensagem": 'Authorization: Basic segredo-basico; password="segredo com espaços"',
+             "itens": [{"api-key": "segredo-chave", "campo": "categoria"}] * 35,
+             "aninhado": {"a": {"b": {"c": {"d": {"e": {"f": {"g": "demais"}}}}}}}}
+    seguro = sanitizar_corpo(corpo)
+    assert "segredo" not in json.dumps(seguro)
+    assert seguro["itens"][0]["campo"] == "categoria"
+    assert seguro["itens"][-1] == {"truncado": True, "itens_omitidos": 5}
+    assert "truncado" in json.dumps(seguro["aninhado"])
+    item = detalhar_erro(ErroMarketplace(400, corpo["mensagem"], corpo), "bling", {"produto": 1, "acao": "mover_produto"})
+    assert "segredo" not in json.dumps(item)
+
+
+def test_diario_classifica_timeout(tmp_path, provider_nuvemshop):
+    from unittest.mock import Mock
+    import requests
+
+    diario = DiarioAgnostico(tmp_path / "timeout.json", {"provider": "nuvemshop"})
+    motor = AplicadorUniversal(provider_nuvemshop, Mock(), diario, {}, log=lambda _: None)
+    motor._executar_acao = Mock(side_effect=requests.Timeout("tempo esgotado"))
+    motor.executar([{"seq": 1, "acao": "mover_produto", "produto": 123, "para": [42]}])
+    item = carregar_diario_agnostico(diario.caminho)["acoes"][0]
+    assert item["classificacao"] == "rede_rate_limit_indisponibilidade"
+
+
 class TestDiarioAgnostico:
     """Testes para o DiarioAgnostico."""
 

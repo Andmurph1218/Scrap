@@ -1,0 +1,166 @@
+import importlib.util
+import json
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from wago.marketplaces.bling_provider import BlingClient, BlingProvider
+from wago.marketplaces.rate_limit import RateLimiter
+
+
+@pytest.fixture
+def smoke():
+    caminho = Path(__file__).resolve().parents[1] / "scripts/smoke_bling.py"
+    assert caminho.exists(), "Script de smoke test ainda não implementado"
+    spec = importlib.util.spec_from_file_location("smoke_bling", caminho)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def candidatos():
+    historicos = [{"id": i, "status": "ignorado_variacao_invalida", "categoria_id_alvo": "sensor"} for i in range(1, 12)]
+    atuais = [{"id": i, "status": "erro", "http_status": 400, "categoria_id_alvo": "sensor"} for i in range(20, 31)]
+    return atuais, historicos
+
+
+def test_selecao_limitada_exclui_confirmados_e_deduplica(smoke):
+    atuais, historicos = candidatos()
+    atuais.append({"id": 1, "status": "erro", "http_status": 403, "categoria_id_alvo": "sensor"})
+    itens = smoke.selecionar(atuais, historicos + historicos, {"sensor": 42}, {2}, 5)
+    assert len(itens) == 10
+    assert len({i["produto_id"] for i in itens}) == 10
+    assert {i["produto_id"] for i in itens}.isdisjoint({1, 2})
+    assert sum(i["bucket"] == "variacao_invalida" for i in itens) == 5
+    assert sum(i["bucket"] == "http_400" for i in itens) == 5
+    assert all(i["categoria_id"] == 42 for i in itens)
+
+
+@pytest.mark.parametrize("quantidade", [0, 4, 11, 100])
+def test_quantidade_fora_de_5_a_10_e_recusada(smoke, quantidade):
+    with pytest.raises(ValueError):
+        smoke.selecionar(*candidatos(), {"sensor": 42}, set(), quantidade)
+
+
+def test_selecao_insuficiente_nao_autoriza_execucao(smoke):
+    with pytest.raises(ValueError):
+        smoke.selecionar(*candidatos(), {}, set(), 5)
+
+
+def test_modo_padrao_nao_cria_provider(smoke, monkeypatch, capsys):
+    monkeypatch.setattr(smoke, "preparar", lambda n: smoke.selecionar(*candidatos(), {"sensor": 42}, set(), n))
+    factory = Mock(side_effect=AssertionError("Não deve instanciar API"))
+    monkeypatch.setattr(smoke, "criar_provider", factory)
+    assert smoke.main([]) == 0
+    factory.assert_not_called()
+    assert "sem chamadas" in capsys.readouterr().out
+
+
+def provider_fake(respostas):
+    agora = [0.0]
+    esperas = []
+
+    def dormir(n):
+        esperas.append(n)
+        agora[0] += n
+
+    limiter = RateLimiter(relogio=lambda: agora[0], dormir=dormir)
+    session = Mock()
+    session.request.side_effect = respostas
+    auth = Mock()
+    auth.access_token.return_value = "segredo"
+    return BlingProvider(BlingClient(auth, limiter=limiter, session=session)), session, esperas
+
+
+def resposta(status, corpo):
+    r = Mock(status_code=status, headers={"Retry-After": "1"})
+    r.json.return_value = corpo
+    return r
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_para_no_primeiro_403_429_sem_retry_ou_item_seguinte(smoke, status):
+    provider, session, _ = provider_fake([resposta(status, {"error": {"access_token": "segredo", "message": "parar"}})])
+    itens = smoke.selecionar(*candidatos(), {"sensor": 42}, set(), 5)
+    eventos = []
+    resultado = smoke.executar(itens, provider, eventos.append)
+    assert resultado["interrompido"] == status
+    assert session.request.call_count == 1
+    assert any(e.get("http_status") == status and "corpo_sanitizado" in e for e in eventos)
+    assert "segredo" not in json.dumps(eventos)
+    assert not any(c.args[0] == "PUT" for c in session.request.call_args_list)
+
+
+def test_patch_get_verificacao_e_limiter_ativo(smoke):
+    respostas = []
+    for _ in range(10):
+        respostas.extend([resposta(200, {"data": {"categoria": {"id": 7}}}),
+                          resposta(204, {}), resposta(200, {"data": {"categoria": {"id": 42}}})])
+    provider, session, esperas = provider_fake(respostas)
+    itens = smoke.selecionar(*candidatos(), {"sensor": 42}, set(), 5)
+    eventos = []
+    resultado = smoke.executar(itens, provider, eventos.append)
+    assert resultado["confirmados"] == 10
+    assert session.request.call_count == 30
+    assert provider.client.limiter.requisicoes_dia == 30
+    assert len(esperas) == 29 and all(n >= 0.699 for n in esperas)
+    anteriores = [e for e in eventos if e["evento"] == "antes_patch"]
+    assert len(anteriores) == 10
+    assert all(e["categorias_anteriores"] == [7] and e["categorias_alvo"] == [42] for e in anteriores)
+    assert eventos.index(anteriores[0]) < next(n for n, e in enumerate(eventos) if e["evento"] == "request" and e["metodo"] == "PATCH")
+    for chamada in session.request.call_args_list[1::3]:
+        assert chamada.args[0] == "PATCH"
+        assert chamada.kwargs["json"] == {"categoria": {"id": 42}}
+    assert "segredo" not in json.dumps(eventos)
+
+
+def test_sem_alvo_continua_excluido_e_atuais_tem_prioridade(smoke):
+    atuais, historicos = candidatos()
+    atuais.insert(0, {"id": 999, "status": "erro", "http_status": 400, "categoria_id_alvo": None})
+    itens = smoke.selecionar(atuais, historicos, {"sensor": 42}, set(), 5)
+    http = [i for i in itens if i["bucket"] == "http_400"]
+    assert len(http) == 5
+    assert 999 not in {i["produto_id"] for i in itens}
+    assert all(i["etapa_pendencia"] == "ultima_execucao" for i in http)
+
+
+def test_categoria_vazia_e_valida_com_rollback_manual(smoke):
+    respostas = []
+    for _ in range(10):
+        respostas.extend([resposta(200, {"data": {"categorias": []}}), resposta(204, {}),
+                          resposta(200, {"data": {"categoria": {"id": 42}}})])
+    provider, session, _ = provider_fake(respostas)
+    eventos = []
+    resultado = smoke.executar(smoke.selecionar(*candidatos(), {"sensor": 42}, set(), 5), provider, eventos.append)
+    assert resultado["confirmados"] == 10
+    registros = [e for e in eventos if e["evento"] == "antes_patch"]
+    assert len(registros) == 10
+    assert all(e["categorias_anteriores"] == [] and e["categorias_alvo"] == [42] for e in registros)
+    assert all(e["rollback_categoria_vazia"] == "manual; não via PATCH simples" for e in registros)
+    assert sum(c.args[0] == "PATCH" for c in session.request.call_args_list) == 10
+
+
+def test_categoria_anterior_desconhecida_impede_patch(smoke):
+    provider, session, _ = provider_fake([resposta(200, {"data": {"id": i}}) for i in range(10)])
+    itens = smoke.selecionar(*candidatos(), {"sensor": 42}, set(), 5)
+    resultado = smoke.executar(itens, provider, lambda _: None)
+    assert resultado["confirmados"] == 0
+    assert all(c.args[0] == "GET" for c in session.request.call_args_list)
+
+
+@pytest.mark.parametrize("categorias", [[], [42, 43]])
+def test_bling_rejeita_multiplas_sem_selecionar_primeira(categorias):
+    provider, session, _ = provider_fake([])
+    from wago.marketplaces.base import ErroMarketplace
+
+    with pytest.raises(ErroMarketplace, match="exige uma categoria"):
+        provider.atualizar_produto_parcial(123, {"categorias": categorias})
+    session.request.assert_not_called()
+
+
+def test_payloads_e_quantidades_externas_nao_burlam_limite(smoke):
+    provider, session, _ = provider_fake([])
+    with pytest.raises(ValueError):
+        smoke.executar([{"produto_id": 1, "categoria_id": 42}] * 100, provider, lambda _: None)
+    session.request.assert_not_called()
