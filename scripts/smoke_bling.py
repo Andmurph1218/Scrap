@@ -104,9 +104,11 @@ def executar(itens, provider, log):
         raise ValueError("IDs de produto/categoria inválidos ou produtos repetidos.")
     client = provider.client
     if provider.nome != "bling" or not isinstance(client.limiter, RateLimiter) or client.limiter.intervalo < INTERVALO_MINIMO:
-        raise ValueError("Smoke exige o limiter Bling ativo com intervalo mínimo de 0,7s.")
+        raise ValueError("Smoke exige o limiter Bling ativo com intervalo mínimo de 1s.")
     permitidos = {f"{client.url_base}/produtos/{pid}" for pid in ids}
     session = client.session
+    observador = client.observador_http
+    client.observador_http = log
     client.session = SessaoSmoke(session, permitidos, log)
     resumo = {"confirmados": 0, "falhas": 0, "interrompido": None}
     try:
@@ -137,6 +139,7 @@ def executar(itens, provider, log):
                     break
     finally:
         client.session = session
+        client.observador_http = observador
         log({"evento": "resumo", **resumo})
     return resumo
 
@@ -298,8 +301,10 @@ def executar_lote(itens, provider, log, confirmar, *, forcar_ids=()):
         raise ValueError("Forçar aceita até sete IDs positivos únicos pertencentes ao lote.")
     client = provider.client
     if provider.nome != "bling" or not isinstance(client.limiter, RateLimiter) or client.limiter.intervalo < INTERVALO_MINIMO:
-        raise ValueError("Limiter Bling de 0,7s obrigatório.")
+        raise ValueError("Limiter Bling de 1s obrigatório.")
     session = client.session
+    observador = client.observador_http
+    client.observador_http = log
     client.session = SessaoSmoke(session, {f"{client.url_base}/produtos/{pid}" for pid in ids}, log)
     resumo = {"total": len(itens), "processados": 0, "sucesso": 0, "ja_no_alvo": 0, "code93": 0,
               "code93_preventivo": 0, "code93_http": 0, "manuais_resolvidos": [], "forcar_ids": sorted(forcados),
@@ -376,6 +381,7 @@ def executar_lote(itens, provider, log, confirmar, *, forcar_ids=()):
                 break
     finally:
         client.session = session
+        client.observador_http = observador
         log({"evento": "resumo_lote", **resumo})
     return resumo
 

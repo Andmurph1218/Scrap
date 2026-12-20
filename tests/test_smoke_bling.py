@@ -445,6 +445,48 @@ def test_forcar_ids_cli_recusa_lista_invalida_sem_api(smoke, ids, monkeypatch):
     factory.assert_not_called()
 
 
+def test_limiter_nao_comprime_transporte_com_logging_lento_e_registra_monotonico(smoke):
+    respostas = [resposta(200, {"data": {"categorias": [7]}}), resposta(200, {}),
+                 resposta(200, {"data": {"categorias": [42]}})]
+    provider, session, _ = provider_fake([])
+    limiter = provider.client.limiter
+    limiter.intervalo = 1.0
+    envios, eventos = [], []
+
+    def transporte(*args, **kwargs):
+        envios.append(limiter.relogio())
+        limiter.dormir(0.2)
+        return respostas.pop(0)
+
+    def log(evento):
+        eventos.append(evento)
+        if evento.get("evento") == "request" and not envios:
+            limiter.dormir(0.4)
+
+    session.request.side_effect = transporte
+    r = smoke.executar_lote(lote_ids(1), provider, log, Mock())
+    assert r["sucesso"] == 1
+    assert all(b - a >= limiter.intervalo for a, b in zip(envios, envios[1:])), envios
+    tentativas = [e for e in eventos if e["evento"] == "tentativa_http"]
+    assert len(tentativas) == 3
+    assert all(e["tentativa"] == 1 and e["reserva_duracao_s"] >= 0 for e in tentativas)
+    assert all(e["monotonico_envio"] >= e["monotonico_liberacao"] for e in tentativas)
+    assert [e["monotonico_envio"] for e in tentativas] == sorted(e["monotonico_envio"] for e in tentativas)
+    assert provider.client.observador_http is None
+
+
+def test_telemetria_conta_cada_tentativa_de_retry_sem_alterar_retry_after(smoke):
+    provider, session, esperas = provider_fake([resposta(500, {}), resposta(200, {"data": {"id": 1}})])
+    eventos = []
+    provider.client.observador_http = eventos.append
+    provider.client.requisitar("GET", "/produtos/1")
+    assert [e["tentativa"] for e in eventos] == [1, 2]
+    assert [e["repeticao"] for e in eventos] == [False, True]
+    assert eventos[1]["monotonico_envio"] - eventos[0]["monotonico_envio"] >= 1.0
+    assert esperas == [1.0]
+    assert session.request.call_count == 2
+
+
 def test_payloads_e_quantidades_externas_nao_burlam_limite(smoke):
     provider, session, _ = provider_fake([])
     with pytest.raises(ValueError):

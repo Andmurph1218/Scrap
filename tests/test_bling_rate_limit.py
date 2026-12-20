@@ -26,11 +26,35 @@ def _limiter(por_dia=120_000):
     return limiter, relogio, dormidas
 
 
-def test_espaca_no_minimo_de_07s_entre_requisicoes():
+def test_espaca_no_minimo_de_1s_entre_requisicoes():
     limiter, _relogio, dormidas = _limiter()
     limiter.adquirir()
     limiter.adquirir()
-    assert dormidas == [0.7]
+    assert limiter.intervalo == 1.0
+    assert dormidas == [1.0]
+
+
+def test_reserva_sqlite_lenta_nao_comprime_o_intervalo(tmp_path, monkeypatch):
+    relogio = RelogioAvancando(0.0)
+    limiter = RateLimiter(banco=tmp_path / "bling.sqlite", relogio=relogio,
+                          dormir=lambda s: setattr(relogio, "agora", relogio.agora + s))
+    limiter.intervalo = 1.0
+    reservar = limiter._reservar
+    atrasos = iter([0.04, 0.0, 0.2, 0.0, 1.4, 0.0])
+
+    def reserva_lenta(metodo, repeticao):
+        relogio.agora += next(atrasos)
+        reservar(metodo, repeticao)
+
+    monkeypatch.setattr(limiter, "_reservar", reserva_lenta)
+    envios, registros = [], []
+    for _ in range(6):
+        registros.append(limiter.adquirir())
+        envios.append(relogio.agora)
+    assert all(b - a >= limiter.intervalo for a, b in zip(envios, envios[1:])), envios
+    assert registros[0]["reserva_duracao_s"] == pytest.approx(0.04)
+    assert registros[0]["monotonico_liberacao"] == envios[0]
+    assert limiter.consumo()["total"] == 6
 
 
 def test_espacamento_se_sustenta_com_latencia_entre_requisicoes():

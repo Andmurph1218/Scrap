@@ -18,8 +18,8 @@ from collections.abc import Callable, Mapping
 
 from wago.marketplaces.base import ErroRateLimit
 
-#: Espaçamento conservador mínimo entre requisições (na prática ~1.4 req/s).
-INTERVALO_MINIMO = 0.7
+#: Espaçamento conservador mínimo entre requisições (no máximo 1 req/s).
+INTERVALO_MINIMO = 1.0
 
 #: Janela da cota diária: 24 horas a partir da primeira requisição do processo.
 JANELA_DIARIA = 24 * 60 * 60
@@ -134,7 +134,7 @@ class RateLimiter:
             con.execute("UPDATE cota_diaria SET total=total+1, leituras=leituras+?, escritas=escritas+?, retries=retries+? WHERE conta=? AND dia=?", (leitura, 1 - leitura, int(repeticao), self.conta, dia))
             self.requisicoes_dia = total + 1
 
-    def adquirir(self, *, metodo="GET", repeticao=False) -> None:
+    def adquirir(self, *, metodo="GET", repeticao=False) -> dict:
         """Espera o intervalo mínimo, valida a cota diária e conta a requisição.
 
         Levanta `ErroRateLimit` quando a cota diária acabou: não dá para
@@ -154,6 +154,13 @@ class RateLimiter:
             if self.requisicoes_dia >= self.por_dia:
                 raise ErroRateLimit(429, "cota diária do Bling esgotada", tipo_limite="diario_local")
 
+        inicio_reserva = self.relogio()
+        if self.banco:
+            self._reservar(metodo, repeticao)
+        else:
+            self.requisicoes_dia += 1
+        agora = self.relogio()
+        duracao_reserva = agora - inicio_reserva
         if self._ultima is not None:
             espera = max(0.0, self.intervalo - (agora - self._ultima))
             if espera > 0:
@@ -161,13 +168,13 @@ class RateLimiter:
                     esperar_cancelavel(espera, self.cancelado, self.dormir)
                 else:
                     self.dormir(espera)
-                agora = self.relogio()
 
-        self._ultima = agora
-        if self.banco:
-            self._reservar(metodo, repeticao)
-        else:
-            self.requisicoes_dia += 1
+        self._ultima = self.relogio()
+        return {"monotonico_liberacao": self._ultima, "reserva_duracao_s": duracao_reserva,
+                "intervalo_configurado_s": self.intervalo}
+
+    def finalizar_tentativa(self):
+        self._ultima = self.relogio()
 
     def aguardar_429(self, headers: Mapping[str, str], tentativa: int) -> float:
         """Dorme o atraso do HTTP 429 e devolve o valor usado.
@@ -177,7 +184,7 @@ class RateLimiter:
         """
         atraso = self._atraso_retry_after(headers)
         if atraso is None:
-            atraso = INTERVALO_MINIMO * 2**tentativa
+            atraso = 0.7 * 2**tentativa
         if self.cancelado:
             esperar_cancelavel(atraso, self.cancelado, self.dormir)
         else:

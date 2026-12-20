@@ -167,6 +167,15 @@ class BlingClient:
         self.chamadas_http = 0
         self.chamadas_por_endpoint: dict[str, int] = {}
         self.respostas_http: dict[int, int] = {}
+        self.observador_http = None
+        self.ultima_tentativa = None
+
+    def _enviar(self, metodo, url, **kwargs):
+        try:
+            return self.session.request(metodo, url, **kwargs)
+        finally:
+            if isinstance(self.limiter, RateLimiter):
+                self.limiter.finalizar_tentativa()
 
     # ---- HTTP -----------------------------------------------------------
     def requisitar(
@@ -188,16 +197,25 @@ class BlingClient:
         tentativa = 1
         erros_429 = 0
         erros_rede = 0
+        numero_envio = 0
         repetivel = metodo.upper() in ("GET", "HEAD", "PUT", "DELETE") or (
             metodo.upper() == "PATCH" and caminho.startswith("/produtos/"))
         while tentativa <= MAX_TENTATIVAS:
             headers = self._headers()
-            self.limiter.adquirir(metodo=metodo, repeticao=tentativa > 1 or renovou)
+            repeticao = tentativa > 1 or renovou
+            telemetria = self.limiter.adquirir(metodo=metodo, repeticao=repeticao)
             self.chamadas_http += 1
+            numero_envio += 1
             chave = f"{metodo.upper()} {caminho}"
             self.chamadas_por_endpoint[chave] = self.chamadas_por_endpoint.get(chave, 0) + 1
+            if isinstance(telemetria, dict):
+                self.ultima_tentativa = {"evento": "tentativa_http", "metodo": metodo, "endpoint": caminho,
+                                         "tentativa": numero_envio, "tentativa_retry": tentativa, "repeticao": repeticao,
+                                         **telemetria, "monotonico_envio": self.limiter.relogio()}
+                if self.observador_http:
+                    self.observador_http(self.ultima_tentativa.copy())
             try:
-                resposta = self.session.request(
+                resposta = self._enviar(
                     metodo,
                     url,
                     headers=headers,
