@@ -225,21 +225,53 @@ def triar_400(itens, mapping, evidencias):
             "politica": "Triagem local não confirma produtos. Exigir GET fresco antes de confirmação ou PATCH; inconclusivos não são candidatos a PATCH sem essa leitura."}
 
 
-def preparar_drenagem(tamanho):
+def ids_forcados(texto):
+    try:
+        ids = tuple(int(v.strip()) for v in texto.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Informe de 1 a 7 IDs positivos separados por vírgula.") from exc
+    if not 1 <= len(ids) <= 7 or len(set(ids)) != len(ids) or any(pid <= 0 for pid in ids):
+        raise argparse.ArgumentTypeError("Informe de 1 a 7 IDs positivos únicos.")
+    return ids
+
+
+def code93_http(status, corpo):
+    if status != 400 or not isinstance(corpo, dict) or not isinstance(corpo.get("error"), dict):
+        return False
+    erro = corpo["error"]
+    campos = erro.get("fields")
+    return any(isinstance(c, dict) and str(c.get("code")) == "93"
+               for c in [erro, *(campos if isinstance(campos, list) else [])])
+
+
+def preparar_drenagem(tamanho, *, forcar_ids=()):
     if not 1 <= tamanho <= 200:
         raise ValueError("Tamanho de lote deve estar entre 1 e 200; padrão 50, um lote por invocação.")
+    forcados = set(forcar_ids)
+    if len(forcados) != len(forcar_ids) or len(forcados) > 7 or any(not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 for pid in forcados):
+        raise ValueError("O micro-lote aceita no máximo sete IDs positivos únicos.")
+    if forcados and tamanho != len(forcados):
+        raise ValueError("O tamanho do micro-lote deve coincidir com a lista explícita.")
     mapping = _carregar_bling_mapping()
     _, evidencias = carregar_evidencias()
     adiados = {pid for pid, e in evidencias.items() if e.get("code93")}
-    for caminho in (OUT / "bling-lotes").glob("lote-*.json"):
+    ultimos = {}
+    arquivos = sorted((OUT / "bling-lotes").glob("lote-*.json"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+    for caminho in arquivos:
         anterior = json.loads(caminho.read_text(encoding="utf-8"))
         adiados.update(anterior.get("defeito_cadastro_manual", []))
         adiados.update(i["produto_id"] for i in anterior.get("resultados", []) if i.get("status") == "erro")
+        ultimos.update({i["produto_id"]: i for i in anterior.get("resultados", [])})
+    pendentes = pendencias_locais()
+    ids_pendentes = {i["id"] for i in pendentes}
+    preventivos = {pid for pid, i in ultimos.items() if i.get("status") == "defeito_cadastro_manual" and not i.get("http_status")}
+    if forcados - (preventivos & ids_pendentes):
+        raise ValueError("Forçar exige IDs ainda pendentes cujo último resultado foi preventivo, não erro HTTP ou confirmado.")
     plano = json.loads((ROOT / "data/taxonomia/planos/plano-bling-real.json").read_text(encoding="utf-8"))
     acoes = {int(a["produto"]): a for a in plano.get("fases", {}).get("mover", [])}
     elegiveis, sem_alvo = [], []
-    for item in pendencias_locais():
-        if item.get("causa") != "variacao_invalida" or item["id"] in adiados:
+    for item in pendentes:
+        if item.get("causa") != "variacao_invalida" or (forcados and item["id"] not in forcados) or (not forcados and item["id"] in adiados):
             continue
         alvo = mapping.get(item.get("categoria_id_alvo"))
         para = acoes.get(item["id"], {}).get("para")
@@ -247,56 +279,83 @@ def preparar_drenagem(tamanho):
             sem_alvo.append(item["id"])
             continue
         elegiveis.append({"produto_id": item["id"], "categoria_id": alvo, "bucket": "variacao_invalida", "nome": item.get("nome")})
-    return {"itens": elegiveis[:tamanho], "total_elegiveis": len(elegiveis), "adiados_revisao": sorted(adiados), "sem_alvo_unico": sem_alvo,
-            "politica": "Um único lote por execução; não repete automaticamente erros de lotes anteriores. Confirmações apenas após GET fresco coerente. Sem reconciliação global."}
+    if forcados and {i["produto_id"] for i in elegiveis} != forcados:
+        raise ValueError("Todos os IDs forçados devem ser variações pendentes com alvo único validado no plano original.")
+    return {"itens": elegiveis[:tamanho], "total_elegiveis": len(elegiveis), "adiados_revisao": sorted((adiados & ids_pendentes) - forcados),
+            "sem_alvo_unico": sem_alvo, "forcar_ids": sorted(forcados),
+            "politica": "Um único lote por execução; sem retry automático de erros. Forçar ignora somente a heurística dos IDs explícitos. Confirmações após GET coerente; manuais resolvidos saem da revisão ativa, preservando o histórico."}
 
 
-def executar_lote(itens, provider, log, confirmar):
+def executar_lote(itens, provider, log, confirmar, *, forcar_ids=()):
     if not 1 <= len(itens) <= 200 or any(i.get("bucket") != "variacao_invalida" for i in itens):
         raise ValueError("A drenagem aceita somente variações históricas, de 1 a 200 itens por invocação.")
     ids = [i["produto_id"] for i in itens]
     if len(ids) != len(set(ids)) or any(not isinstance(i[k], int) or isinstance(i[k], bool) or i[k] <= 0
                                       for i in itens for k in ("produto_id", "categoria_id")):
         raise ValueError("IDs inválidos ou repetidos.")
+    forcados = set(forcar_ids)
+    if len(forcados) != len(forcar_ids) or len(forcados) > 7 or not forcados <= set(ids) or any(not isinstance(pid, int) or isinstance(pid, bool) for pid in forcados):
+        raise ValueError("Forçar aceita até sete IDs positivos únicos pertencentes ao lote.")
     client = provider.client
     if provider.nome != "bling" or not isinstance(client.limiter, RateLimiter) or client.limiter.intervalo < INTERVALO_MINIMO:
         raise ValueError("Limiter Bling de 0,7s obrigatório.")
     session = client.session
     client.session = SessaoSmoke(session, {f"{client.url_base}/produtos/{pid}" for pid in ids}, log)
     resumo = {"total": len(itens), "processados": 0, "sucesso": 0, "ja_no_alvo": 0, "code93": 0,
+              "code93_preventivo": 0, "code93_http": 0, "manuais_resolvidos": [], "forcar_ids": sorted(forcados),
               "outros_erros": 0, "interrompido": None, "defeito_cadastro_manual": [], "resultados": []}
     try:
         for item in itens:
             pid, alvo = item["produto_id"], item["categoria_id"]
             log({"evento": "item", **item})
-            resultado = {"produto_id": pid, "categorias_alvo": [alvo]}
+            resultado = {"produto_id": pid, "categorias_alvo": [alvo], "forcado": pid in forcados,
+                         "patch_enviado": False, "get_verificado": False, "falso_positivo_heuristica": None}
+            fase = "GET_antes"
             try:
                 antes = _dicionario(client.requisitar("GET", f"/produtos/{pid}"))
                 if not any(k in antes for k in ("categoria", "categorias")):
                     raise ErroMarketplace(0, "Categoria anterior desconhecida; PATCH não executado")
                 anteriores = _ids_produto(antes)
+                indicio = indicio_code93(antes)
+                variacoes = antes.get("variacoes")
                 resultado["categorias_anteriores"] = anteriores
+                resultado["evidencia_get"] = {"formato": antes.get("formato"), "variacoes_presente": "variacoes" in antes,
+                                              "variacoes_tipo": type(variacoes).__name__ if "variacoes" in antes else None,
+                                              "variacoes_quantidade": len(variacoes) if isinstance(variacoes, (list, dict, str)) else None,
+                                              "variacoes_falsa": not variacoes if "variacoes" in antes else None,
+                                              "indicio_code93": indicio}
                 if anteriores == [alvo]:
-                    resultado["status"] = "ja_no_alvo"
-                elif indicio_code93(antes):
-                    resultado["status"] = "defeito_cadastro_manual"
+                    resultado.update(status="ja_no_alvo", get_verificado=True)
+                elif indicio and pid not in forcados:
+                    resultado.update(status="defeito_cadastro_manual", origem_indicio="get_preventivo",
+                                     code93_confirmado=False, classificacao="dados_produto_validacao")
                 else:
+                    fase = "PATCH"
                     log({"evento": "antes_patch", "produto_id": pid, "bucket": item["bucket"],
                          "categorias_anteriores": anteriores, "categorias_alvo": [alvo],
+                         "forcado": pid in forcados, "evidencia_get": resultado["evidencia_get"],
                          "rollback_categoria_vazia": "manual; não via PATCH simples" if not anteriores else None,
                          "capturado_em": datetime.now(timezone.utc).isoformat()})
+                    resultado["patch_enviado"] = True
                     provider.atualizar_produto_parcial(pid, {"categorias": [alvo]})
+                    fase = "GET_verificacao"
                     depois = _dicionario(client.requisitar("GET", f"/produtos/{pid}"))
                     if not any(k in depois for k in ("categoria", "categorias")) or _ids_produto(depois) != [alvo]:
                         raise ErroMarketplace(0, "GET de verificação divergente; não confirmar")
-                    resultado["status"] = "sucesso"
+                    resultado.update(status="sucesso", get_verificado=True,
+                                     falso_positivo_heuristica=True if pid in forcados and indicio else None)
                 if resultado["status"] in ("sucesso", "ja_no_alvo"):
                     log({"evento": "verificado", **resultado})
                     confirmar(pid, [alvo])
                     resumo["sucesso"] += 1
                     resumo["ja_no_alvo"] += resultado["status"] == "ja_no_alvo"
+                    if pid in forcados:
+                        resumo["manuais_resolvidos"].append(pid)
             except ErroMarketplace as exc:
-                resultado.update(status="defeito_cadastro_manual" if indicio_code93(exc.corpo) else "erro",
+                real = fase == "PATCH" and code93_http(exc.status, exc.corpo)
+                resultado.update(status="defeito_cadastro_manual" if real else "erro", fase_erro=fase,
+                                 origem_indicio="patch_http_400_code93" if real else None, code93_confirmado=real,
+                                 falso_positivo_heuristica=False if real and pid in forcados and resultado.get("evidencia_get", {}).get("indicio_code93") else None,
                                  **detalhar_erro(exc, "bling", {"produto": pid, "acao": "drenar_categoria"}))
                 if isinstance(exc, PararSmoke) or exc.status in (403, 429):
                     resumo["interrompido"] = exc.status
@@ -305,6 +364,8 @@ def executar_lote(itens, provider, log, confirmar):
                 resumo["interrompido"] = "erro_inesperado_ou_confirmacao_local"
             if resultado["status"] == "defeito_cadastro_manual":
                 resumo["code93"] += 1
+                resumo["code93_preventivo"] += resultado.get("origem_indicio") == "get_preventivo"
+                resumo["code93_http"] += resultado.get("code93_confirmado") is True
                 resumo["defeito_cadastro_manual"].append(pid)
             elif resultado["status"] == "erro":
                 resumo["outros_erros"] += 1
@@ -336,6 +397,7 @@ def main(argv=None):
     modos = parser.add_mutually_exclusive_group()
     modos.add_argument("--triagem-400", action="store_true", help="Gera grupos e IDs com dados locais; nunca confirma nem chama API.")
     modos.add_argument("--drenar-variacoes", action="store_true", help="Prepara um lote de variações; sem API por padrão. Uma invocação por lote, uma instância por vez.")
+    modos.add_argument("--forcar-ids", type=ids_forcados, metavar="ID1,ID2,...", help="Micro-lote de até sete preventivos explícitos; ignora só a heurística, nunca 429/403. Prévia offline por padrão.")
     parser.add_argument("--tamanho-lote", type=int, choices=range(1, 201), default=50)
     args = parser.parse_args(argv)
     if args.triagem_400:
@@ -348,8 +410,9 @@ def main(argv=None):
         destino = gravar_relatorio(relatorio, "triagem-400")
         print(json.dumps({"total": relatorio["total"], "contagens": relatorio["contagens"], "relatorio": str(destino)}, ensure_ascii=False, indent=2))
         return 0
-    if args.drenar_variacoes:
-        preparacao = preparar_drenagem(args.tamanho_lote)
+    if args.drenar_variacoes or args.forcar_ids:
+        preparacao = (preparar_drenagem(len(args.forcar_ids), forcar_ids=args.forcar_ids)
+                      if args.forcar_ids else preparar_drenagem(args.tamanho_lote))
         destino = gravar_relatorio(preparacao, "preparacao-lote")
         print(json.dumps({"modo": "execução real" if args.executar else "preparação sem chamadas",
                           "selecionados": len(preparacao["itens"]), "total_elegiveis": preparacao["total_elegiveis"],
@@ -365,7 +428,8 @@ def main(argv=None):
                 arquivo.write(json.dumps({"em": datetime.now(timezone.utc).isoformat(), **evento}, ensure_ascii=False) + "\n")
                 arquivo.flush()
             log_lote({"evento": "preparacao", **preparacao})
-            resultado = executar_lote(preparacao["itens"], criar_provider("bling"), log_lote, confirmar)
+            resultado = executar_lote(preparacao["itens"], criar_provider("bling"), log_lote, confirmar,
+                                      forcar_ids=args.forcar_ids or ())
             banco = ROOT / "data/taxonomia/confirmacoes-bling.sqlite"
             with closing(sqlite3.connect(banco.resolve().as_uri() + "?mode=ro", uri=True)) as con:
                 atuais = {int(pid): json.loads(cats) for pid, cats in con.execute("SELECT produto, categorias FROM confirmacoes")}
@@ -380,7 +444,7 @@ def main(argv=None):
         with relatorio.open("x", encoding="utf-8") as arquivo:
             json.dump(resultado, arquivo, ensure_ascii=False, indent=2)
         print(json.dumps({"relatorio": str(relatorio), "jsonl": str(jsonl),
-                          **{k: resultado[k] for k in ("total", "processados", "sucesso", "ja_no_alvo", "code93", "outros_erros", "interrompido")}}, ensure_ascii=False, indent=2))
+                          **{k: resultado[k] for k in ("total", "processados", "sucesso", "ja_no_alvo", "code93", "code93_preventivo", "code93_http", "manuais_resolvidos", "outros_erros", "interrompido")}}, ensure_ascii=False, indent=2))
         return 1 if resultado["interrompido"] or resultado["code93"] or resultado["outros_erros"] or divergentes else 0
     itens = preparar(args.por_bucket)
     print(json.dumps({"modo": "execução real" if args.executar else "preparação sem chamadas",

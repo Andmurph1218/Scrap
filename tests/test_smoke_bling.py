@@ -320,6 +320,131 @@ def test_triagem_recusa_executar_antes_de_criar_provider(smoke, monkeypatch):
     factory.assert_not_called()
 
 
+def test_forcar_ids_ignora_so_heuristica_dos_ids_explicitos(smoke):
+    dados = {"data": {"categorias": [7], "formato": "V", "variacoes": []}}
+    provider, session, _ = provider_fake([resposta(200, dados), resposta(200, {}),
+                                        resposta(200, {"data": {"categorias": [42]}}), resposta(200, dados)])
+    confirmar = Mock()
+    eventos = []
+    r = smoke.executar_lote(lote_ids(1, 2), provider, eventos.append, confirmar, forcar_ids=(1,))
+    assert r["sucesso"] == 1 and r["code93_preventivo"] == 1 and r["code93_http"] == 0
+    assert r["manuais_resolvidos"] == [1] and r["defeito_cadastro_manual"] == [2]
+    assert r["resultados"][0]["falso_positivo_heuristica"] is True
+    assert r["resultados"][0]["evidencia_get"]["variacoes_quantidade"] == 0
+    assert r["resultados"][0]["evidencia_get"]["formato"] == "V"
+    confirmar.assert_called_once_with(1, [42])
+    assert [c.args[0] for c in session.request.call_args_list] == ["GET", "PATCH", "GET", "GET"]
+    antes = next(i for i, e in enumerate(eventos) if e["evento"] == "antes_patch")
+    patch = next(i for i, e in enumerate(eventos) if e["evento"] == "request" and e["metodo"] == "PATCH")
+    assert antes < patch
+
+
+def test_forcado_code93_http_real_permanece_manual_sem_confirmar(smoke):
+    provider, session, _ = provider_fake([
+        resposta(200, {"data": {"categorias": [7], "formato": "V", "variacoes": []}}),
+        resposta(400, {"error": {"fields": [{"code": 93, "element": "formato", "msg": "Obrigatório informar as variações do produto"}]}})])
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1), provider, lambda _: None, confirmar, forcar_ids=(1,))
+    assert r["code93_http"] == 1 and r["code93_preventivo"] == 0
+    assert r["defeito_cadastro_manual"] == [1] and r["manuais_resolvidos"] == []
+    item = r["resultados"][0]
+    assert item["code93_confirmado"] is True and item["falso_positivo_heuristica"] is False
+    assert item["classificacao"] == "dados_produto_validacao"
+    confirmar.assert_not_called()
+    assert session.request.call_count == 2
+
+
+@pytest.mark.parametrize("corpo", [{"produto": {"code": 93}}, {"error": {"formato": "V", "variacoes": []}}])
+def test_erro_forcado_nao_confunde_heuristica_com_code93_http(smoke, corpo):
+    provider, _, _ = provider_fake([resposta(200, {"data": {"categorias": [7]}}), resposta(400, corpo)])
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1), provider, lambda _: None, confirmar, forcar_ids=(1,))
+    assert r["code93_http"] == 0 and r["outros_erros"] == 1
+    assert r["resultados"][0]["classificacao"] == "dados_produto_validacao"
+    confirmar.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("fase", [0, 1, 2])
+def test_forcado_respeita_parada_dura_inclusive_verificacao(smoke, status, fase):
+    respostas = [resposta(200, {"data": {"categorias": [7], "formato": "V", "variacoes": []}}),
+                 resposta(200, {}), resposta(200, {"data": {"categorias": [42]}})]
+    respostas[fase] = resposta(status, {})
+    provider, session, _ = provider_fake(respostas)
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1, 2), provider, lambda _: None, confirmar, forcar_ids=(1, 2))
+    assert r["interrompido"] == status and session.request.call_count == fase + 1
+    confirmar.assert_not_called()
+
+
+def test_forcado_ja_no_alvo_nao_envia_patch_nem_declara_falso_positivo(smoke):
+    provider, session, _ = provider_fake([resposta(200, {"data": {"categorias": [42], "formato": "V", "variacoes": []}})])
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1), provider, lambda _: None, confirmar, forcar_ids=(1,))
+    assert r["ja_no_alvo"] == 1 and r["manuais_resolvidos"] == [1]
+    assert r["resultados"][0]["falso_positivo_heuristica"] is None
+    assert session.request.call_count == 1
+    confirmar.assert_called_once_with(1, [42])
+
+
+def test_forcado_nao_burla_chave_ausente_ou_escopo_dos_ids(smoke):
+    provider, session, _ = provider_fake([resposta(200, {"data": {"formato": "V", "variacoes": []}})])
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1), provider, lambda _: None, confirmar, forcar_ids=(1,))
+    assert r["outros_erros"] == 1 and session.request.call_count == 1
+    confirmar.assert_not_called()
+    with pytest.raises(ValueError):
+        smoke.executar_lote(lote_ids(1), provider, lambda _: None, confirmar, forcar_ids=(2,))
+    assert session.request.call_count == 1
+
+
+def test_preparar_forcados_so_aceita_preventivos_pendentes_com_alvo_unico(smoke, monkeypatch, tmp_path):
+    monkeypatch.setattr(smoke, "ROOT", tmp_path)
+    monkeypatch.setattr(smoke, "OUT", tmp_path / "out")
+    planos = tmp_path / "data/taxonomia/planos"
+    planos.mkdir(parents=True)
+    (planos / "plano-bling-real.json").write_text(json.dumps({"fases": {"mover": [
+        {"produto": 1, "para": [42]}, {"produto": 2, "para": [42]}]}}))
+    pasta = smoke.OUT / "bling-lotes"
+    pasta.mkdir(parents=True)
+    (pasta / "lote-teste.json").write_text(json.dumps({"defeito_cadastro_manual": [1, 2], "resultados": [
+        {"produto_id": 1, "status": "defeito_cadastro_manual"},
+        {"produto_id": 2, "status": "defeito_cadastro_manual", "http_status": 400}]}))
+    monkeypatch.setattr(smoke, "_carregar_bling_mapping", lambda: {"sensor": 42})
+    monkeypatch.setattr(smoke, "carregar_evidencias", lambda: ("snapshot", {}))
+    pendentes = [{"id": i, "causa": "variacao_invalida", "categoria_id_alvo": "sensor"} for i in (1, 2)]
+    monkeypatch.setattr(smoke, "pendencias_locais", lambda: pendentes)
+    assert [i["produto_id"] for i in smoke.preparar_drenagem(1, forcar_ids=(1,))["itens"]] == [1]
+    for ids in ((2,), (3,), tuple(range(1, 9))):
+        with pytest.raises(ValueError):
+            smoke.preparar_drenagem(len(ids), forcar_ids=ids)
+    pendentes.pop(0)
+    with pytest.raises(ValueError):
+        smoke.preparar_drenagem(1, forcar_ids=(1,))
+    assert 1 not in smoke.preparar_drenagem(50)["adiados_revisao"]
+
+
+def test_forcar_ids_cli_offline_nao_instancia_provider(smoke, monkeypatch, tmp_path):
+    factory = Mock(side_effect=AssertionError("Sem API"))
+    preparar = Mock(return_value={"itens": lote_ids(1, 2), "total_elegiveis": 2})
+    monkeypatch.setattr(smoke, "criar_provider", factory)
+    monkeypatch.setattr(smoke, "preparar_drenagem", preparar)
+    monkeypatch.setattr(smoke, "OUT", tmp_path)
+    assert smoke.main(["--forcar-ids", "1,2"]) == 0
+    preparar.assert_called_once_with(2, forcar_ids=(1, 2))
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("ids", ["", "1,1", "0", "-1", "1,,2", "1,2,3,4,5,6,7,8"])
+def test_forcar_ids_cli_recusa_lista_invalida_sem_api(smoke, ids, monkeypatch):
+    factory = Mock(side_effect=AssertionError("Sem API"))
+    monkeypatch.setattr(smoke, "criar_provider", factory)
+    with pytest.raises(SystemExit) as exc:
+        smoke.main(["--forcar-ids", ids])
+    assert exc.value.code == 2
+    factory.assert_not_called()
+
+
 def test_payloads_e_quantidades_externas_nao_burlam_limite(smoke):
     provider, session, _ = provider_fake([])
     with pytest.raises(ValueError):
