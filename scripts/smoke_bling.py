@@ -141,12 +141,247 @@ def executar(itens, provider, log):
     return resumo
 
 
+def pendencias_locais():
+    if Path.cwd().resolve() != ROOT.resolve():
+        raise ValueError(f"Execute a partir da raiz do checkout: {ROOT}")
+    banco = ROOT / "data/taxonomia/confirmacoes-bling.sqlite"
+    with closing(sqlite3.connect(banco.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+        confirmados = {int(pid) for pid, in con.execute("SELECT produto FROM confirmacoes")}
+    itens = {}
+    for fonte, etapa in ((_itens_diario_bling(), "ultima_execucao"), (_itens_bloqueados_bling(), "historico")):
+        for item in fonte:
+            pid = int(item["id"])
+            if pid not in confirmados:
+                itens.setdefault(pid, _pendencia_bling(item, etapa))
+    return list(itens.values())
+
+
+def indicio_code93(valor):
+    if isinstance(valor, dict):
+        if str(valor.get("code")) == "93":
+            return True
+        if valor.get("formato") == "V" and "variacoes" in valor and not valor["variacoes"]:
+            return True
+        return any(indicio_code93(v) for v in valor.values())
+    return isinstance(valor, list) and any(indicio_code93(v) for v in valor)
+
+
+def carregar_evidencias():
+    arquivos = list((ROOT / "data/taxonomia/normalizados").glob("snapshot-bling-normalizado-*.json"))
+    snapshot = max(arquivos, key=lambda p: p.stat().st_mtime_ns)
+    dados = json.loads(snapshot.read_text(encoding="utf-8"))
+    evidencias = {int(p["id"]): {"produto": p, "fonte": str(snapshot), "em": dados.get("gerado_em"), "code93": False}
+                  for p in dados["produtos"]}
+    logs = [*(OUT / "bling-smoke").glob("*.jsonl"), *(OUT / "bling-lotes").glob("lote-*.jsonl")]
+    eventos = []
+    for caminho in logs:
+        for linha in caminho.read_text(encoding="utf-8").splitlines():
+            if linha.strip():
+                evento = json.loads(linha)
+                if evento.get("evento") == "response":
+                    eventos.append((evento.get("em", ""), caminho, evento))
+    for em, caminho, evento in sorted(eventos, key=lambda x: x[0]):
+        pid = int(evento["endpoint"].rsplit("/", 1)[-1])
+        anterior = evidencias.get(pid, {})
+        instante = datetime.fromisoformat(em)
+        observado = datetime.fromisoformat(anterior["em"]) if anterior.get("em") else None
+        if observado and observado.tzinfo is None:
+            from datetime import timedelta
+            observado = observado.replace(tzinfo=timezone(timedelta(hours=-3)))
+        if observado and instante < observado:
+            continue
+        corpo = evento.get("corpo_sanitizado")
+        if evento["metodo"] == "GET" and evento["http_status"] == 200 and isinstance(corpo, dict):
+            produto = corpo.get("data", corpo)
+            evidencias[pid] = {"produto": produto, "fonte": str(caminho), "em": em, "code93": anterior.get("code93", False)}
+        elif evento["metodo"] == "PATCH":
+            if indicio_code93(corpo) or 200 <= evento["http_status"] < 300:
+                evidencias[pid] = {**anterior, "fonte": str(caminho), "em": em, "code93": indicio_code93(corpo)}
+    return str(snapshot), evidencias
+
+
+def triar_400(itens, mapping, evidencias):
+    grupos = {k: [] for k in ("ja_no_alvo", "candidato_patch", "suspeito_code93", "inconclusivo")}
+    detalhes = []
+    for item in itens:
+        pid = int(item["id"])
+        evidencia = evidencias.get(pid, {})
+        produto = evidencia.get("produto") or {}
+        alvo = mapping.get(item.get("categoria_id_alvo"))
+        anteriores = _ids_produto(produto) if any(k in produto for k in ("categoria", "categorias")) else None
+        suspeito = evidencia.get("code93") or indicio_code93(produto) or indicio_code93(item.get("corpo_sanitizado"))
+        if suspeito:
+            grupo = "suspeito_code93"
+        elif not isinstance(alvo, int) or isinstance(alvo, bool) or alvo <= 0 or anteriores is None:
+            grupo = "inconclusivo"
+        else:
+            grupo = "ja_no_alvo" if anteriores == [alvo] else "candidato_patch"
+        grupos[grupo].append(pid)
+        detalhes.append({"produto_id": pid, "grupo": grupo, "etapa_pendencia": item.get("etapa_pendencia"),
+                         "categorias_anteriores": anteriores, "categorias_alvo": [alvo] if alvo else None,
+                         "fonte": evidencia.get("fonte"), "observado_em": evidencia.get("em"),
+                         "motivo_inconclusivo": "alvo ausente ou categoria anterior não observada" if grupo == "inconclusivo" else None})
+    return {"total": len(itens), "contagens": {k: len(v) for k, v in grupos.items()}, "grupos": grupos, "itens": detalhes,
+            "politica": "Triagem local não confirma produtos. Exigir GET fresco antes de confirmação ou PATCH; inconclusivos não são candidatos a PATCH sem essa leitura."}
+
+
+def preparar_drenagem(tamanho):
+    if not 1 <= tamanho <= 200:
+        raise ValueError("Tamanho de lote deve estar entre 1 e 200; padrão 50, um lote por invocação.")
+    mapping = _carregar_bling_mapping()
+    _, evidencias = carregar_evidencias()
+    adiados = {pid for pid, e in evidencias.items() if e.get("code93")}
+    for caminho in (OUT / "bling-lotes").glob("lote-*.json"):
+        anterior = json.loads(caminho.read_text(encoding="utf-8"))
+        adiados.update(anterior.get("defeito_cadastro_manual", []))
+        adiados.update(i["produto_id"] for i in anterior.get("resultados", []) if i.get("status") == "erro")
+    plano = json.loads((ROOT / "data/taxonomia/planos/plano-bling-real.json").read_text(encoding="utf-8"))
+    acoes = {int(a["produto"]): a for a in plano.get("fases", {}).get("mover", [])}
+    elegiveis, sem_alvo = [], []
+    for item in pendencias_locais():
+        if item.get("causa") != "variacao_invalida" or item["id"] in adiados:
+            continue
+        alvo = mapping.get(item.get("categoria_id_alvo"))
+        para = acoes.get(item["id"], {}).get("para")
+        if not isinstance(para, list) or len(para) != 1 or para != [alvo] or not isinstance(alvo, int) or isinstance(alvo, bool) or alvo <= 0:
+            sem_alvo.append(item["id"])
+            continue
+        elegiveis.append({"produto_id": item["id"], "categoria_id": alvo, "bucket": "variacao_invalida", "nome": item.get("nome")})
+    return {"itens": elegiveis[:tamanho], "total_elegiveis": len(elegiveis), "adiados_revisao": sorted(adiados), "sem_alvo_unico": sem_alvo,
+            "politica": "Um único lote por execução; não repete automaticamente erros de lotes anteriores. Confirmações apenas após GET fresco coerente. Sem reconciliação global."}
+
+
+def executar_lote(itens, provider, log, confirmar):
+    if not 1 <= len(itens) <= 200 or any(i.get("bucket") != "variacao_invalida" for i in itens):
+        raise ValueError("A drenagem aceita somente variações históricas, de 1 a 200 itens por invocação.")
+    ids = [i["produto_id"] for i in itens]
+    if len(ids) != len(set(ids)) or any(not isinstance(i[k], int) or isinstance(i[k], bool) or i[k] <= 0
+                                      for i in itens for k in ("produto_id", "categoria_id")):
+        raise ValueError("IDs inválidos ou repetidos.")
+    client = provider.client
+    if provider.nome != "bling" or not isinstance(client.limiter, RateLimiter) or client.limiter.intervalo < INTERVALO_MINIMO:
+        raise ValueError("Limiter Bling de 0,7s obrigatório.")
+    session = client.session
+    client.session = SessaoSmoke(session, {f"{client.url_base}/produtos/{pid}" for pid in ids}, log)
+    resumo = {"total": len(itens), "processados": 0, "sucesso": 0, "ja_no_alvo": 0, "code93": 0,
+              "outros_erros": 0, "interrompido": None, "defeito_cadastro_manual": [], "resultados": []}
+    try:
+        for item in itens:
+            pid, alvo = item["produto_id"], item["categoria_id"]
+            log({"evento": "item", **item})
+            resultado = {"produto_id": pid, "categorias_alvo": [alvo]}
+            try:
+                antes = _dicionario(client.requisitar("GET", f"/produtos/{pid}"))
+                if not any(k in antes for k in ("categoria", "categorias")):
+                    raise ErroMarketplace(0, "Categoria anterior desconhecida; PATCH não executado")
+                anteriores = _ids_produto(antes)
+                resultado["categorias_anteriores"] = anteriores
+                if anteriores == [alvo]:
+                    resultado["status"] = "ja_no_alvo"
+                elif indicio_code93(antes):
+                    resultado["status"] = "defeito_cadastro_manual"
+                else:
+                    log({"evento": "antes_patch", "produto_id": pid, "bucket": item["bucket"],
+                         "categorias_anteriores": anteriores, "categorias_alvo": [alvo],
+                         "rollback_categoria_vazia": "manual; não via PATCH simples" if not anteriores else None,
+                         "capturado_em": datetime.now(timezone.utc).isoformat()})
+                    provider.atualizar_produto_parcial(pid, {"categorias": [alvo]})
+                    depois = _dicionario(client.requisitar("GET", f"/produtos/{pid}"))
+                    if not any(k in depois for k in ("categoria", "categorias")) or _ids_produto(depois) != [alvo]:
+                        raise ErroMarketplace(0, "GET de verificação divergente; não confirmar")
+                    resultado["status"] = "sucesso"
+                if resultado["status"] in ("sucesso", "ja_no_alvo"):
+                    log({"evento": "verificado", **resultado})
+                    confirmar(pid, [alvo])
+                    resumo["sucesso"] += 1
+                    resumo["ja_no_alvo"] += resultado["status"] == "ja_no_alvo"
+            except ErroMarketplace as exc:
+                resultado.update(status="defeito_cadastro_manual" if indicio_code93(exc.corpo) else "erro",
+                                 **detalhar_erro(exc, "bling", {"produto": pid, "acao": "drenar_categoria"}))
+                if isinstance(exc, PararSmoke) or exc.status in (403, 429):
+                    resumo["interrompido"] = exc.status
+            except Exception as exc:
+                resultado.update(status="erro", **detalhar_erro(exc, "bling", {"produto": pid, "acao": "drenar_categoria"}))
+                resumo["interrompido"] = "erro_inesperado_ou_confirmacao_local"
+            if resultado["status"] == "defeito_cadastro_manual":
+                resumo["code93"] += 1
+                resumo["defeito_cadastro_manual"].append(pid)
+            elif resultado["status"] == "erro":
+                resumo["outros_erros"] += 1
+            resumo["processados"] += 1
+            resumo["resultados"].append(resultado)
+            log({"evento": "resultado", "bucket": item["bucket"], **resultado})
+            if resumo["interrompido"] is not None:
+                break
+    finally:
+        client.session = session
+        log({"evento": "resumo_lote", **resumo})
+    return resumo
+
+
+def gravar_relatorio(dados, prefixo):
+    pasta = OUT / "bling-lotes"
+    pasta.mkdir(parents=True, exist_ok=True)
+    destino = pasta / f"{prefixo}-{datetime.now().strftime('%Y%m%dT%H%M%S%f')}.json"
+    with destino.open("x", encoding="utf-8") as arquivo:
+        json.dump(dados, arquivo, ensure_ascii=False, indent=2)
+    return destino
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Prepara smoke Bling de 5–10 itens por bucket; sem chamadas por padrão. "
                                      "Bling exige exatamente uma categoria alvo: listas vazias ou múltiplas são rejeitadas, nunca reduzidas à primeira.")
     parser.add_argument("--por-bucket", type=int, choices=range(5, 11), default=5)
-    parser.add_argument("--executar", action="store_true", help="Efetua PATCH reais e GET de verificação, limitado aos candidatos selecionados.")
+    parser.add_argument("--executar", action="store_true", help="Autoriza chamadas reais somente no smoke ou em um lote de variações.")
+    modos = parser.add_mutually_exclusive_group()
+    modos.add_argument("--triagem-400", action="store_true", help="Gera grupos e IDs com dados locais; nunca confirma nem chama API.")
+    modos.add_argument("--drenar-variacoes", action="store_true", help="Prepara um lote de variações; sem API por padrão. Uma invocação por lote, uma instância por vez.")
+    parser.add_argument("--tamanho-lote", type=int, choices=range(1, 201), default=50)
     args = parser.parse_args(argv)
+    if args.triagem_400:
+        if args.executar:
+            parser.error("Triagem é estritamente offline; --executar não é permitido.")
+        snapshot, evidencias = carregar_evidencias()
+        itens = [i for i in pendencias_locais() if i.get("http_status") == 400]
+        relatorio = triar_400(itens, _carregar_bling_mapping(), evidencias)
+        relatorio["snapshot"] = snapshot
+        destino = gravar_relatorio(relatorio, "triagem-400")
+        print(json.dumps({"total": relatorio["total"], "contagens": relatorio["contagens"], "relatorio": str(destino)}, ensure_ascii=False, indent=2))
+        return 0
+    if args.drenar_variacoes:
+        preparacao = preparar_drenagem(args.tamanho_lote)
+        destino = gravar_relatorio(preparacao, "preparacao-lote")
+        print(json.dumps({"modo": "execução real" if args.executar else "preparação sem chamadas",
+                          "selecionados": len(preparacao["itens"]), "total_elegiveis": preparacao["total_elegiveis"],
+                          "preparacao": str(destino)}, ensure_ascii=False, indent=2))
+        if not args.executar or not preparacao["itens"]:
+            return 0
+        from wago.taxonomia.confirmacoes_bling import confirmar
+        from wago.dashboard.taxonomia import _pendencias_por_causa
+
+        jsonl = destino.with_name(destino.name.replace("preparacao-lote-", "lote-")).with_suffix(".jsonl")
+        with jsonl.open("x", encoding="utf-8") as arquivo:
+            def log_lote(evento):
+                arquivo.write(json.dumps({"em": datetime.now(timezone.utc).isoformat(), **evento}, ensure_ascii=False) + "\n")
+                arquivo.flush()
+            log_lote({"evento": "preparacao", **preparacao})
+            resultado = executar_lote(preparacao["itens"], criar_provider("bling"), log_lote, confirmar)
+            banco = ROOT / "data/taxonomia/confirmacoes-bling.sqlite"
+            with closing(sqlite3.connect(banco.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+                atuais = {int(pid): json.loads(cats) for pid, cats in con.execute("SELECT produto, categorias FROM confirmacoes")}
+            sucessos = [r for r in resultado["resultados"] if r["status"] in ("sucesso", "ja_no_alvo")]
+            divergentes = [r["produto_id"] for r in sucessos if atuais.get(r["produto_id"]) != r["categorias_alvo"]]
+            resultado["reconciliacao_lote"] = {"confirmados": len(sucessos) - len(divergentes), "divergentes": divergentes,
+                                               "escopo": [r["produto_id"] for r in sucessos]}
+            resultado["pendencias_por_causa"] = _pendencias_por_causa(pendencias_locais())
+            log_lote({"evento": "reconciliacao_lote", **resultado["reconciliacao_lote"],
+                      "pendencias_por_causa": resultado["pendencias_por_causa"]})
+        relatorio = jsonl.with_suffix(".json")
+        with relatorio.open("x", encoding="utf-8") as arquivo:
+            json.dump(resultado, arquivo, ensure_ascii=False, indent=2)
+        print(json.dumps({"relatorio": str(relatorio), "jsonl": str(jsonl),
+                          **{k: resultado[k] for k in ("total", "processados", "sucesso", "ja_no_alvo", "code93", "outros_erros", "interrompido")}}, ensure_ascii=False, indent=2))
+        return 1 if resultado["interrompido"] or resultado["code93"] or resultado["outros_erros"] or divergentes else 0
     itens = preparar(args.por_bucket)
     print(json.dumps({"modo": "execução real" if args.executar else "preparação sem chamadas",
                       "regra_categorias": "Exatamente uma categoria alvo no Bling; rejeitar zero ou múltiplas, sem escolher a primeira.",

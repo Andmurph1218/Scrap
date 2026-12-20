@@ -159,6 +159,167 @@ def test_bling_rejeita_multiplas_sem_selecionar_primeira(categorias):
     session.request.assert_not_called()
 
 
+def test_triagem_nao_inventa_categoria_anterior_e_separa_code93(smoke):
+    itens = [{"id": i, "categoria_id_alvo": "sensor", "etapa_pendencia": "ultima_execucao"} for i in range(1, 6)]
+    evidencias = {1: {"produto": {"categorias": [42]}}, 2: {"produto": {"categorias": []}},
+                  3: {"produto": {"categorias": [7]}, "code93": True},
+                  5: {"produto": {"categorias": [7], "formato": "V", "variacoes": []}}}
+    r = smoke.triar_400(itens, {"sensor": 42}, evidencias)
+    assert r["grupos"] == {"ja_no_alvo": [1], "candidato_patch": [2],
+                            "suspeito_code93": [3, 5], "inconclusivo": [4]}
+    assert sum(r["contagens"].values()) == 5
+
+
+def lote_ids(*ids):
+    return [{"produto_id": i, "categoria_id": 42, "bucket": "variacao_invalida"} for i in ids]
+
+
+def test_lote_confirma_so_get_coerente_e_preserva_outros_ids(smoke):
+    provider, session, _ = provider_fake([resposta(200, {"data": {"categoria": {"id": 7}}}),
+                                        resposta(200, {}), resposta(200, {"data": {"categoria": {"id": 42}}})])
+    confirmacoes = {999: [10]}
+    eventos = []
+    r = smoke.executar_lote(lote_ids(1), provider, eventos.append, lambda pid, cats: confirmacoes.update({pid: cats}))
+    assert r["sucesso"] == 1 and r["outros_erros"] == 0
+    assert confirmacoes == {999: [10], 1: [42]}
+    antes = next(i for i, e in enumerate(eventos) if e["evento"] == "antes_patch")
+    patch = next(i for i, e in enumerate(eventos) if e["evento"] == "request" and e["metodo"] == "PATCH")
+    assert antes < patch
+    assert session.request.call_count == 3
+
+
+def test_lote_ja_no_alvo_confirma_sem_patch_com_get_fresco(smoke):
+    provider, session, _ = provider_fake([resposta(200, {"data": {"categoria": {"id": 42}}})])
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1), provider, lambda _: None, confirmar)
+    assert r["sucesso"] == r["ja_no_alvo"] == 1
+    confirmar.assert_called_once_with(1, [42])
+    assert session.request.call_count == 1 and session.request.call_args.args[0] == "GET"
+
+
+@pytest.mark.parametrize("na_leitura", [True, False])
+def test_lote_code93_e_separado_sem_confirmacao(smoke, na_leitura):
+    defeito = {"data": {"categorias": [7], "formato": "V", "variacoes": []}}
+    erro = {"error": {"fields": [{"code": 93, "element": "formato"}]}}
+    respostas = [resposta(200, defeito)] if na_leitura else [resposta(200, {"data": {"categorias": [7]}}), resposta(400, erro)]
+    provider, session, _ = provider_fake(respostas)
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1), provider, lambda _: None, confirmar)
+    assert r["code93"] == 1 and r["defeito_cadastro_manual"] == [1]
+    confirmar.assert_not_called()
+    if na_leitura:
+        assert session.request.call_count == 1
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("fase", [0, 1, 2])
+def test_lote_para_em_403_429_sem_retry_ou_proximo_item(smoke, status, fase):
+    respostas = [resposta(200, {"data": {"categorias": [7]}}), resposta(200, {}),
+                 resposta(200, {"data": {"categorias": [42]}})]
+    respostas[fase] = resposta(status, {})
+    provider, session, _ = provider_fake(respostas)
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1, 2), provider, lambda _: None, confirmar)
+    assert r["interrompido"] == status and session.request.call_count == fase + 1
+    confirmar.assert_not_called()
+
+
+@pytest.mark.parametrize("respostas", [
+    [resposta(200, {"data": {"nome": "sem categoria observável"}})],
+    [resposta(200, {"data": {"categorias": [7]}}), resposta(200, {}), resposta(200, {"data": {"categorias": [99]}})],
+])
+def test_lote_nao_confirma_chave_ausente_ou_verificacao_divergente(smoke, respostas):
+    provider, _, _ = provider_fake(respostas)
+    confirmar = Mock()
+    r = smoke.executar_lote(lote_ids(1), provider, lambda _: None, confirmar)
+    assert r["outros_erros"] == 1 and r["sucesso"] == 0
+    confirmar.assert_not_called()
+
+
+def test_lote_rejeita_lote_completo_ou_bucket_400(smoke):
+    provider, session, _ = provider_fake([])
+    with pytest.raises(ValueError):
+        smoke.executar_lote(lote_ids(*range(1, 2164)), provider, lambda _: None, Mock())
+    itens = lote_ids(1)
+    itens[0]["bucket"] = "http_400"
+    with pytest.raises(ValueError):
+        smoke.executar_lote(itens, provider, lambda _: None, Mock())
+    session.request.assert_not_called()
+
+
+def test_preparacao_drenagem_nao_instancia_api_ou_confirma(smoke, monkeypatch, tmp_path):
+    factory = Mock(side_effect=AssertionError("API não autorizada"))
+    monkeypatch.setattr(smoke, "criar_provider", factory)
+    monkeypatch.setattr(smoke, "preparar_drenagem", lambda tamanho: {"itens": lote_ids(1), "total_elegiveis": 1})
+    monkeypatch.setattr(smoke, "OUT", tmp_path)
+    assert smoke.main(["--drenar-variacoes", "--tamanho-lote", "50"]) == 0
+    factory.assert_not_called()
+
+
+def test_formato_v_sem_chave_variacoes_nao_prova_code93(smoke):
+    assert not smoke.indicio_code93({"formato": "V"})
+    assert smoke.indicio_code93({"formato": "V", "variacoes": []})
+
+
+@pytest.mark.parametrize("tamanho", [0, 201, 2163])
+def test_preparar_lote_recusa_limites_antes_de_ler_dados(smoke, tamanho):
+    with pytest.raises(ValueError):
+        smoke.preparar_drenagem(tamanho)
+
+
+def test_preparar_lote_exclui_manual_e_erros_anteriores(smoke, monkeypatch, tmp_path):
+    monkeypatch.setattr(smoke, "ROOT", tmp_path)
+    monkeypatch.setattr(smoke, "OUT", tmp_path / "out")
+    planos = tmp_path / "data/taxonomia/planos"
+    planos.mkdir(parents=True)
+    (planos / "plano-bling-real.json").write_text(json.dumps({"fases": {"mover": [
+        {"produto": 1, "para": [42]}, {"produto": 2, "para": [42]}]}}))
+    monkeypatch.setattr(smoke, "_carregar_bling_mapping", lambda: {"sensor": 42})
+    monkeypatch.setattr(smoke, "carregar_evidencias", lambda: ("snapshot", {2: {"code93": True}}))
+    monkeypatch.setattr(smoke, "pendencias_locais", lambda: [
+        {"id": 1, "causa": "variacao_invalida", "categoria_id_alvo": "sensor"},
+        {"id": 2, "causa": "variacao_invalida", "categoria_id_alvo": "sensor"},
+        {"id": 3, "causa": "dados_produto_validacao", "categoria_id_alvo": "sensor"}])
+    r = smoke.preparar_drenagem(50)
+    assert [i["produto_id"] for i in r["itens"]] == [1]
+    pasta = smoke.OUT / "bling-lotes"
+    pasta.mkdir(parents=True)
+    (pasta / "lote-teste.json").write_text(json.dumps({"resultados": [{"produto_id": 1, "status": "erro"}]}))
+    assert smoke.preparar_drenagem(50)["itens"] == []
+
+
+def test_evidencia_respeita_tempo_e_sucesso_posterior_ao_code93(smoke, monkeypatch, tmp_path):
+    monkeypatch.setattr(smoke, "ROOT", tmp_path)
+    monkeypatch.setattr(smoke, "OUT", tmp_path / "out")
+    normalizados = tmp_path / "data/taxonomia/normalizados"
+    normalizados.mkdir(parents=True)
+    (normalizados / "snapshot-bling-normalizado-teste.json").write_text(json.dumps({
+        "gerado_em": "2026-12-19T17:35:22", "produtos": [{"id": 1, "categorias": [7]}]}))
+    pasta = smoke.OUT / "bling-smoke"
+    pasta.mkdir(parents=True)
+    base = {"evento": "response", "endpoint": "/produtos/1", "metodo": "PATCH"}
+    eventos = [
+        {**base, "em": "2026-12-19T18:00:00+00:00", "http_status": 200, "corpo_sanitizado": {}},
+        {**base, "em": "2026-12-19T23:00:00+00:00", "http_status": 400, "corpo_sanitizado": {"code": 93}},
+        {**base, "em": "2026-12-19T23:01:00+00:00", "http_status": 200, "corpo_sanitizado": {}},
+        {**base, "em": "2026-12-19T23:02:00+00:00", "metodo": "GET", "http_status": 200,
+         "corpo_sanitizado": {"data": {"categoria": {"id": 42}}}},
+    ]
+    (pasta / "smoke-teste.jsonl").write_text("\n".join(json.dumps(e) for e in eventos))
+    _, evidencia = smoke.carregar_evidencias()
+    assert evidencia[1]["produto"]["categoria"] == {"id": 42}
+    assert evidencia[1]["code93"] is False
+
+
+def test_triagem_recusa_executar_antes_de_criar_provider(smoke, monkeypatch):
+    factory = Mock(side_effect=AssertionError("API não autorizada"))
+    monkeypatch.setattr(smoke, "criar_provider", factory)
+    with pytest.raises(SystemExit) as erro:
+        smoke.main(["--triagem-400", "--executar"])
+    assert erro.value.code == 2
+    factory.assert_not_called()
+
+
 def test_payloads_e_quantidades_externas_nao_burlam_limite(smoke):
     provider, session, _ = provider_fake([])
     with pytest.raises(ValueError):
